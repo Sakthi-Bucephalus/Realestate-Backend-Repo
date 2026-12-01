@@ -8,6 +8,12 @@ const MetaWebhookEventSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+    ownerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
     eventId: {
       type: String,
       trim: true,
@@ -72,7 +78,8 @@ const MetaWebhookEventSchema = new mongoose.Schema(
   }
 );
 
-// Idempotency index on leadgenId and pageId to prevent duplicate webhook processing
+// Idempotency index on organizationId, leadgenId and pageId to prevent duplicate webhook processing per tenant
+MetaWebhookEventSchema.index({ organizationId: 1, pageId: 1, leadgenId: 1 });
 MetaWebhookEventSchema.index({ pageId: 1, leadgenId: 1 });
 MetaWebhookEventSchema.index({ status: 1, createdAt: -1 });
 

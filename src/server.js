@@ -21,7 +21,7 @@ const startServer = async () => {
 
     server.listen(PORT, () => {
       console.log(`\n======================================================`);
-      console.log(` EstateFlow Server running in ${process.env.NODE_ENV || 'development'} mode`);
+      console.log(` LevoraLead Server running in ${process.env.NODE_ENV || 'development'} mode`);
       console.log(` API Endpoint: http://localhost:${PORT}`);
       console.log(` Health Check: http://localhost:${PORT}/api/health`);
       console.log(`======================================================\n`);

@@ -7,6 +7,21 @@ const getGraphApiVersion = () => process.env.META_GRAPH_API_VERSION || 'v21.0';
 const getGraphApiBase = () => `https://graph.facebook.com/${getGraphApiVersion()}`;
 
 /**
+ * Helper to create an informative Meta Graph API error without leaking access tokens
+ */
+const createMetaApiError = (errorObj, fallbackMessage) => {
+  const err = new Error(errorObj?.message || fallbackMessage);
+  err.metaCode = errorObj?.code || null;
+  err.metaSubcode = errorObj?.error_subcode || null;
+  err.metaType = errorObj?.type || '';
+  err.isTokenError =
+    errorObj?.code === 190 ||
+    errorObj?.code === 102 ||
+    errorObj?.type === 'OAuthException';
+  return err;
+};
+
+/**
  * Helper to resolve the configured Meta Webhook URL
  * Used by Meta for subscription verification & leadgen event delivery
  */
@@ -40,36 +55,54 @@ const getRedirectUri = (customRedirectUri = null) => {
  * By default requests official lead ads permissions without 'email'
  * (Meta Business / Lead Ads apps reject personal 'email' scope in v21.0)
  */
-const getOAuthScopes = () => {
-  if (process.env.META_SCOPES) {
-    return process.env.META_SCOPES.split(',').map((s) => s.trim()).filter(Boolean).join(',');
+const getOAuthScopes = (options = {}) => {
+  const baseScopes = process.env.META_SCOPES
+    ? process.env.META_SCOPES.split(',').map((s) => s.trim()).filter(Boolean)
+    : [
+        'public_profile',
+        'pages_show_list',
+        'pages_read_engagement',
+        'pages_manage_metadata',
+        'leads_retrieval',
+        'pages_manage_ads',
+      ];
+
+  if (options.includeBusinessManagement && !baseScopes.includes('business_management')) {
+    baseScopes.push('business_management');
   }
-  return [
-    'public_profile',
-    'pages_show_list',
-    'pages_read_engagement',
-    'pages_manage_metadata',
-    'leads_retrieval',
-    'pages_manage_ads',
-  ].join(',');
+
+  return baseScopes.join(',');
 };
 
 /**
  * Generate official Facebook OAuth Dialog URL
+ * Includes auth_type=rerequest by default so Facebook re-prompts for Page selection
+ * and declined permissions instead of silently reusing an empty granular grant.
  */
-const getOAuthUrl = (state, customRedirectUri = null) => {
+const getOAuthUrl = (state, customRedirectUri = null, options = {}) => {
   const appId = process.env.META_APP_ID;
   const redirectUri = getRedirectUri(customRedirectUri);
   const version = getGraphApiVersion();
-  const scopes = getOAuthScopes();
+  const scopes = getOAuthScopes({ includeBusinessManagement: Boolean(options.includeBusinessManagement) });
+  const configId = process.env.META_LOGIN_CONFIG_ID || '';
 
   const params = new URLSearchParams({
     client_id: appId || '',
     redirect_uri: redirectUri,
     state,
-    scope: scopes,
     response_type: 'code',
   });
+
+  if (configId) {
+    params.set('config_id', configId);
+  } else {
+    params.set('scope', scopes);
+  }
+
+  const authType = options.authType !== undefined ? options.authType : 'rerequest';
+  if (authType) {
+    params.set('auth_type', authType);
+  }
 
   return `https://www.facebook.com/${version}/dialog/oauth?${params.toString()}`;
 };
@@ -174,57 +207,186 @@ const exchangeCodeForTokens = async (code, customRedirectUri = null) => {
  */
 const getUserProfile = async (userAccessToken) => {
   const version = getGraphApiVersion();
-  const res = await fetch(`https://graph.facebook.com/${version}/me?fields=id,name&access_token=${userAccessToken}`);
+  const res = await fetch(`https://graph.facebook.com/${version}/me?fields=id,name&access_token=${encodeURIComponent(userAccessToken)}`);
   const data = await res.json();
 
   if (!res.ok || data.error) {
-    throw new Error(data.error?.message || 'Failed to retrieve Facebook user profile');
+    throw createMetaApiError(data.error, 'Failed to retrieve Facebook user profile');
   }
 
   return data;
 };
 
 /**
- * Fetch Facebook Pages that the authorized user manages
+ * Fetch granted and declined permissions for the authorized Facebook user token
  */
-const getUserPages = async (userAccessToken) => {
+const getPermissionsBreakdown = async (userAccessToken) => {
+  try {
+    const version = getGraphApiVersion();
+    const res = await fetch(`https://graph.facebook.com/${version}/me/permissions?access_token=${encodeURIComponent(userAccessToken)}`);
+    const data = await res.json();
+    if (!res.ok || data.error || !Array.isArray(data.data)) {
+      return { granted: [], declined: [], all: [] };
+    }
+    const granted = [];
+    const declined = [];
+    for (const item of data.data) {
+      if (!item?.permission) continue;
+      if (item.status === 'granted') granted.push(item.permission);
+      else if (item.status === 'declined') declined.push(item.permission);
+    }
+    return { granted, declined, all: data.data };
+  } catch {
+    return { granted: [], declined: [], all: [] };
+  }
+};
+
+/**
+ * Fetch granted permissions for the authorized Facebook user token
+ */
+const getGrantedPermissions = async (userAccessToken) => {
+  const breakdown = await getPermissionsBreakdown(userAccessToken);
+  return breakdown.granted;
+};
+
+/**
+ * Non-fatal fallback: discover Pages via Meta Business Portfolios (/me/businesses)
+ * or explicit granular_scopes target_ids when /me/accounts returns empty.
+ */
+const getFallbackManagedPages = async (userAccessToken, granularPageTargetIds = []) => {
   const version = getGraphApiVersion();
-  const url = `https://graph.facebook.com/${version}/me/accounts?fields=id,name,category,tasks,access_token&limit=100&access_token=${userAccessToken}`;
+  const discovered = new Map();
 
-  const res = await fetch(url);
-  const data = await res.json();
-
-  if (!res.ok || data.error) {
-    console.error('[MetaService] getUserPages error:', data.error);
-    throw new Error(data.error?.message || 'Failed to retrieve Facebook Pages from Meta API');
+  // 1. Try Business Portfolio owned_pages and client_pages
+  try {
+    const bizRes = await fetch(
+      `https://graph.facebook.com/${version}/me/businesses?fields=id,name&limit=50&access_token=${encodeURIComponent(userAccessToken)}`
+    );
+    const bizData = await bizRes.json();
+    if (bizRes.ok && Array.isArray(bizData.data)) {
+      for (const biz of bizData.data) {
+        if (!biz?.id) continue;
+        for (const edge of ['owned_pages', 'client_pages']) {
+          try {
+            const pRes = await fetch(
+              `https://graph.facebook.com/${version}/${biz.id}/${edge}?fields=id,name,category,tasks,access_token&limit=100&access_token=${encodeURIComponent(userAccessToken)}`
+            );
+            const pData = await pRes.json();
+            if (pRes.ok && Array.isArray(pData.data)) {
+              for (const page of pData.data) {
+                if (!page?.id) continue;
+                const pid = String(page.id);
+                const existing = discovered.get(pid);
+                if (!existing || (!existing.pageAccessToken && page.access_token)) {
+                  discovered.set(pid, {
+                    pageId: pid,
+                    pageName: page.name || `Page ${pid}`,
+                    pageCategory: page.category || 'Business Page',
+                    pageAccessToken: page.access_token || '',
+                    tasks: page.tasks || [],
+                  });
+                }
+              }
+            }
+          } catch {
+            // Non-fatal fallback
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal fallback when business_management is not granted
   }
 
-  return (data.data || []).map((page) => ({
-    pageId: page.id,
-    pageName: page.name,
-    pageCategory: page.category || 'Business Page',
-    pageAccessToken: page.access_token,
-    tasks: page.tasks || [],
-  }));
+  // 2. Try direct lookup for granular_scopes target_ids if still missing
+  for (const targetId of granularPageTargetIds || []) {
+    const pid = String(targetId || '').trim();
+    if (!pid || discovered.has(pid)) continue;
+    try {
+      const pageRes = await fetch(
+        `https://graph.facebook.com/${version}/${encodeURIComponent(pid)}?fields=id,name,category,tasks,access_token&access_token=${encodeURIComponent(userAccessToken)}`
+      );
+      const page = await pageRes.json();
+      if (pageRes.ok && page?.id && !page.error) {
+        discovered.set(String(page.id), {
+          pageId: String(page.id),
+          pageName: page.name || `Page ${page.id}`,
+          pageCategory: page.category || 'Business Page',
+          pageAccessToken: page.access_token || '',
+          tasks: page.tasks || [],
+        });
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  return Array.from(discovered.values());
+};
+
+/**
+ * Fetch Facebook Pages that the authorized user manages (with pagination & Business fallback)
+ */
+const getUserPages = async (userAccessToken, options = {}) => {
+  const version = getGraphApiVersion();
+  let nextUrl = `https://graph.facebook.com/${version}/me/accounts?fields=id,name,category,tasks,access_token&limit=100&access_token=${encodeURIComponent(userAccessToken)}`;
+  const allPages = [];
+  let pageCount = 0;
+
+  while (nextUrl && pageCount < 10) {
+    pageCount += 1;
+    const res = await fetch(nextUrl);
+    const data = await res.json();
+
+    if (!res.ok || data.error) {
+      console.error('[MetaService] getUserPages error:', data.error?.message || 'Graph API error');
+      throw createMetaApiError(data.error, 'Failed to retrieve Facebook Pages from Meta API');
+    }
+
+    const batch = (data.data || []).map((page) => ({
+      pageId: String(page.id),
+      pageName: page.name,
+      pageCategory: page.category || 'Business Page',
+      pageAccessToken: page.access_token || '',
+      tasks: page.tasks || [],
+    }));
+    allPages.push(...batch);
+    nextUrl = data.paging?.next || null;
+  }
+
+  if (allPages.length === 0 && options.enableFallback !== false) {
+    const fallbackPages = await getFallbackManagedPages(
+      userAccessToken,
+      options.granularPageTargetIds || []
+    );
+    if (fallbackPages.length > 0) {
+      allPages.push(...fallbackPages);
+    }
+  }
+
+  return allPages;
 };
 
 /**
  * Fetch Lead Ads Forms for a specific Facebook Page
  */
 const getPageLeadForms = async (pageId, pageAccessToken) => {
+  if (!pageAccessToken) {
+    throw new Error('Missing Page Access Token. Ensure this Facebook account has Full Control / Manage access on the Page.');
+  }
   const version = getGraphApiVersion();
-  const url = `https://graph.facebook.com/${version}/${pageId}/leadgen_forms?fields=id,name,status,leads_count,created_time,locale&limit=100&access_token=${pageAccessToken}`;
+  const url = `https://graph.facebook.com/${version}/${pageId}/leadgen_forms?fields=id,name,status,leads_count,created_time,locale&limit=100&access_token=${encodeURIComponent(pageAccessToken)}`;
 
   const res = await fetch(url);
   const data = await res.json();
 
   if (!res.ok || data.error) {
-    console.error(`[MetaService] getPageLeadForms for page ${pageId} error:`, data.error);
-    throw new Error(data.error?.message || 'Failed to retrieve lead forms from Facebook Page');
+    console.error(`[MetaService] getPageLeadForms for page ${pageId} error:`, data.error?.message || 'Graph API error');
+    throw createMetaApiError(data.error, 'Failed to retrieve lead forms from Facebook Page');
   }
 
   return (data.data || []).map((form) => ({
-    formId: form.id,
+    formId: String(form.id),
     formName: form.name,
     status: form.status || 'ACTIVE',
     leadsCount: form.leads_count || 0,
@@ -236,6 +398,9 @@ const getPageLeadForms = async (pageId, pageAccessToken) => {
  * Subscribe Meta Lead Ads webhook to a specific Facebook Page
  */
 const subscribePageWebhook = async (pageId, pageAccessToken) => {
+  if (!pageAccessToken) {
+    throw new Error('Missing Page Access Token. Full Control / Manage task on the Facebook Page is required.');
+  }
   const version = getGraphApiVersion();
   const url = `https://graph.facebook.com/${version}/${pageId}/subscribed_apps`;
 
@@ -299,8 +464,8 @@ const getLeadDetails = async (leadgenId, pageAccessToken) => {
   const data = await res.json();
 
   if (!res.ok || data.error) {
-    console.error(`[MetaService] getLeadDetails for lead ${leadgenId} failed:`, data.error);
-    throw new Error(data.error?.message || `Failed to fetch lead ${leadgenId} from Meta`);
+    console.error(`[MetaService] getLeadDetails for lead ${leadgenId} failed:`, data.error?.message || 'Graph API error');
+    throw createMetaApiError(data.error, `Failed to fetch lead ${leadgenId} from Meta`);
   }
 
   return data;
@@ -325,17 +490,28 @@ const getFormLeads = async (formId, pageAccessToken, limit = 50) => {
     'field_data',
   ].join(',');
 
-  const url = `https://graph.facebook.com/${version}/${formId}/leads?fields=${fields}&limit=${limit}&access_token=${pageAccessToken}`;
+  const targetLimit = Math.max(1, Math.min(parseInt(limit, 10) || 50, 500));
+  const batchSize = Math.min(targetLimit, 100);
+  let nextUrl = `https://graph.facebook.com/${version}/${formId}/leads?fields=${fields}&limit=${batchSize}&access_token=${encodeURIComponent(pageAccessToken)}`;
+  const collected = [];
+  let pageCount = 0;
 
-  const res = await fetch(url);
-  const data = await res.json();
+  while (nextUrl && collected.length < targetLimit && pageCount < 10) {
+    pageCount += 1;
+    const res = await fetch(nextUrl);
+    const data = await res.json();
 
-  if (!res.ok || data.error) {
-    console.error(`[MetaService] getFormLeads for form ${formId} failed:`, data.error);
-    throw new Error(data.error?.message || 'Failed to fetch form leads from Meta');
+    if (!res.ok || data.error) {
+      console.error(`[MetaService] getFormLeads for form ${formId} failed:`, data.error?.message || 'Graph API error');
+      throw createMetaApiError(data.error, 'Failed to fetch form leads from Meta');
+    }
+
+    const items = data.data || [];
+    collected.push(...items);
+    nextUrl = data.paging?.next || null;
   }
 
-  return data.data || [];
+  return collected.slice(0, targetLimit);
 };
 
 /**
@@ -480,7 +656,9 @@ const checkTokenHealth = async (userAccessToken) => {
         return {
           isValid,
           scopes: info.scopes || [],
+          granularScopes: info.granular_scopes || [],
           expiresAt,
+          dataAccessExpiresAt: info.data_access_expires_at ? new Date(info.data_access_expires_at * 1000) : null,
           userId: info.user_id,
           appId: info.app_id,
           message: isValid ? 'Token is healthy and valid' : 'Token has expired or was revoked',
@@ -489,12 +667,13 @@ const checkTokenHealth = async (userAccessToken) => {
     }
 
     // Fallback simple /me check
-    const meRes = await fetch(`https://graph.facebook.com/${version}/me?access_token=${userAccessToken}`);
+    const meRes = await fetch(`https://graph.facebook.com/${version}/me?access_token=${encodeURIComponent(userAccessToken)}`);
     const meData = await meRes.json();
 
     if (meRes.ok && meData.id) {
       return {
         isValid: true,
+        granularScopes: [],
         userId: meData.id,
         message: 'Token verified successfully via /me',
       };
@@ -502,14 +681,133 @@ const checkTokenHealth = async (userAccessToken) => {
 
     return {
       isValid: false,
+      granularScopes: [],
       message: meData.error?.message || 'Token verification failed',
     };
   } catch (err) {
     return {
       isValid: false,
+      granularScopes: [],
       message: err.message,
     };
   }
+};
+
+const REQUIRED_PAGE_PERMISSIONS = [
+  'pages_show_list',
+  'pages_read_engagement',
+  'pages_manage_metadata',
+  'leads_retrieval',
+];
+
+/**
+ * Inspect Meta token, granted/declined permissions, granular target_ids, and page conflicts
+ * to provide accurate diagnostics whenever 0 Pages or missing forms occur.
+ */
+const inspectConnectionDiagnostics = async ({
+  userAccessToken,
+  rawPages = [],
+  conflictedPages = [],
+  tokenHealth = null,
+}) => {
+  const [permBreakdown, health] = await Promise.all([
+    getPermissionsBreakdown(userAccessToken),
+    tokenHealth ? Promise.resolve(tokenHealth) : checkTokenHealth(userAccessToken),
+  ]);
+
+  const grantedSet = new Set(permBreakdown.granted || []);
+  const declinedSet = new Set(permBreakdown.declined || []);
+  const missingPermissions = REQUIRED_PAGE_PERMISSIONS.filter((p) => !grantedSet.has(p));
+  const declinedPermissions = REQUIRED_PAGE_PERMISSIONS.filter((p) => declinedSet.has(p));
+
+  const granularScopes = Array.isArray(health?.granularScopes) ? health.granularScopes : [];
+  const pageRelatedGranular = granularScopes.filter((g) =>
+    ['pages_show_list', 'pages_read_engagement', 'pages_manage_metadata', 'leads_retrieval'].includes(g.scope)
+  );
+  const granularPageTargetIds = Array.from(
+    new Set(
+      pageRelatedGranular.flatMap((g) => (Array.isArray(g.target_ids) ? g.target_ids.map(String) : []))
+    )
+  );
+
+  // If Facebook explicitly recorded target_ids: [] on any granular page scope, user selected 0 pages in dialog
+  const hasExplicitEmptyPageSelection =
+    pageRelatedGranular.length > 0 &&
+    pageRelatedGranular.some((g) => Array.isArray(g.target_ids) && g.target_ids.length === 0) &&
+    granularPageTargetIds.length === 0;
+
+  const pagesMissingToken = (rawPages || [])
+    .filter((p) => !p.pageAccessToken)
+    .map((p) => ({ pageId: p.pageId, pageName: p.pageName }));
+
+  const issues = [];
+
+  if (missingPermissions.length > 0) {
+    issues.push({
+      code: 'MISSING_PERMISSIONS',
+      severity: 'error',
+      title: 'Required Facebook Permissions Not Granted',
+      description: `Missing permissions: ${missingPermissions.join(', ')}.`,
+      action: 'Click "Reconnect & Grant Page Permissions" and approve all requested Page and Lead Ads permissions.',
+    });
+  }
+
+  if (hasExplicitEmptyPageSelection) {
+    issues.push({
+      code: 'NO_PAGES_SELECTED_IN_OAUTH',
+      severity: 'warning',
+      title: 'No Facebook Pages Selected During Login',
+      description: 'Permissions were granted, but no specific Facebook Pages were selected in Facebook Login.',
+      action: 'Click "Reconnect & Grant Page Permissions", choose "Opt in to all current and future Pages" (or check your Pages), and continue.',
+    });
+  }
+
+  if (conflictedPages.length > 0) {
+    issues.push({
+      code: 'PAGES_CLAIMED_BY_OTHER_WORKSPACE',
+      severity: 'warning',
+      title: 'Pages Already Connected to Another Workspace',
+      description: `${conflictedPages.length} Facebook Page(s) (${conflictedPages.map((p) => p.pageName || p.pageId).join(', ')}) are already active in another CRM account.`,
+      action: 'Disconnect those Page(s) from the other email workspace first, or use a separate Facebook Page for this email.',
+    });
+  }
+
+  if (pagesMissingToken.length > 0) {
+    issues.push({
+      code: 'PAGES_MISSING_ACCESS_TOKEN',
+      severity: 'warning',
+      title: 'Incomplete Page Access Role',
+      description: `Page(s) ${pagesMissingToken.map((p) => p.pageName).join(', ')} did not return a Page Access Token.`,
+      action: 'In Meta Business Suite / Page Settings -> Page Access, grant this Facebook account Full Control (Manage task).',
+    });
+  }
+
+  if (rawPages.length === 0 && missingPermissions.length === 0 && !hasExplicitEmptyPageSelection) {
+    issues.push({
+      code: 'META_RETURNED_ZERO_PAGES',
+      severity: 'warning',
+      title: 'Meta API Returned 0 Pages for This Facebook Account',
+      description:
+        'All required permissions are granted, yet Facebook Graph API (/me/accounts) returned 0 Pages. This happens when: (1) the Meta App is in Development Mode or lacks Approved Advanced Access in Live Mode and this Facebook account is not added under Meta App Dashboard -> App Roles -> Testers; OR (2) this Facebook account does not have direct Page Access (Full Control / Manage task) on any Facebook Page.',
+      action:
+        'Verify this Facebook account has Admin/Full Control on a Facebook Page, add this account as a Tester in developers.facebook.com (if App Review is not yet approved for Live Mode), and then click "Reconnect & Grant Page Permissions".',
+    });
+  }
+
+  return {
+    checkedAt: new Date().toISOString(),
+    requiredPermissions: REQUIRED_PAGE_PERMISSIONS,
+    grantedPermissions: permBreakdown.granted || [],
+    declinedPermissions,
+    missingPermissions,
+    granularPageTargetIds,
+    hasExplicitEmptyPageSelection,
+    rawPagesCount: rawPages.length,
+    conflictedPagesCount: conflictedPages.length,
+    conflictedPageNames: conflictedPages.map((p) => p.pageName || p.pageId),
+    pagesMissingTokenCount: pagesMissingToken.length,
+    issues,
+  };
 };
 
 module.exports = {
@@ -518,6 +816,8 @@ module.exports = {
   getOAuthScopes,
   exchangeCodeForTokens,
   getUserProfile,
+  getGrantedPermissions,
+  getPermissionsBreakdown,
   getUserPages,
   getPageLeadForms,
   subscribePageWebhook,
@@ -526,6 +826,7 @@ module.exports = {
   getFormLeads,
   parseLeadData,
   checkTokenHealth,
+  inspectConnectionDiagnostics,
   getWebhookUrl,
   getRedirectUri,
 };

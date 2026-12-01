@@ -4,7 +4,18 @@ const User = require('../models/User');
 const { ROLES, isManagingDirectorRole } = require('../constants/roles');
 const { LEAD_STATUSES, AUDIT_ACTIONS } = require('../constants/statuses');
 const { logAudit } = require('../services/auditService');
+const { resolveOwnerIdForOrg } = require('../utils/ownerContext');
 const { broadcastToOrganization, handleSseConnection } = require('../services/realtimeService');
+
+const ASSIGNED_ONLY_ROLES = [
+  ROLES.EMPLOYEE,
+  ROLES.MEDIATOR,
+  ROLES.REFERRALS,
+  ROLES.SALES_MANAGER,
+];
+
+const isAssignedOnlyUser = (user) =>
+  Boolean(user && !isManagingDirectorRole(user.role) && ASSIGNED_ONLY_ROLES.includes(user.role));
 
 // Helper to generate collision-proof sequential lead code within tenant organization
 const generateLeadCode = async (organizationId) => {
@@ -64,12 +75,8 @@ const getLeads = async (req, res, next) => {
     const query = { organizationId: req.organizationId };
 
     // Record-level permission scoping:
-    if (!isManagingDirectorRole(req.user.role)) {
-      if ([ROLES.EMPLOYEE, ROLES.MEDIATOR, ROLES.REFERRALS].includes(req.user.role)) {
-        query.assignedTo = req.user._id;
-      } else if (assignedTo) {
-        query.assignedTo = assignedTo;
-      }
+    if (isAssignedOnlyUser(req.user)) {
+      query.assignedTo = req.user._id;
     } else if (assignedTo) {
       query.assignedTo = assignedTo;
     }
@@ -177,7 +184,7 @@ const getKanbanLeads = async (req, res, next) => {
   try {
     const query = { organizationId: req.organizationId };
 
-    if (req.user.role === ROLES.EMPLOYEE) {
+    if (isAssignedOnlyUser(req.user)) {
       query.assignedTo = req.user._id;
     }
 
@@ -225,7 +232,7 @@ const getLeadById = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Lead not found' });
     }
 
-    if (req.user.role === ROLES.EMPLOYEE && String(lead.assignedTo?._id) !== String(req.user._id)) {
+    if (isAssignedOnlyUser(req.user) && String(lead.assignedTo?._id || lead.assignedTo) !== String(req.user._id)) {
       return res.status(403).json({ success: false, message: 'You are not authorized to view this lead.' });
     }
 
@@ -265,9 +272,13 @@ const createLead = async (req, res, next) => {
     });
 
     const leadCode = await generateLeadCode(req.organizationId);
+    const ownerId = isManagingDirectorRole(req.user.role)
+      ? req.user._id
+      : await resolveOwnerIdForOrg(req.organizationId, req.user._id);
 
     const lead = await Lead.create({
       organizationId: req.organizationId,
+      ownerId,
       leadCode,
       name: name.trim(),
       phone: phone.trim(),
@@ -328,7 +339,7 @@ const updateLead = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Lead not found' });
     }
 
-    if ([ROLES.EMPLOYEE, ROLES.MEDIATOR, ROLES.REFERRALS].includes(req.user.role) && String(lead.assignedTo) !== String(req.user._id)) {
+    if (isAssignedOnlyUser(req.user) && String(lead.assignedTo) !== String(req.user._id)) {
       return res.status(403).json({ success: false, message: 'Not authorized to update this lead.' });
     }
 
@@ -633,7 +644,7 @@ const getLeadsSummaryStats = async (req, res, next) => {
   try {
     const baseQuery = { organizationId: req.organizationId };
 
-    if (req.user.role === ROLES.EMPLOYEE) {
+    if (isAssignedOnlyUser(req.user)) {
       baseQuery.assignedTo = req.user._id;
     }
 
@@ -711,7 +722,7 @@ const updateLeadStatus = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Lead not found' });
     }
 
-    if (req.user.role === ROLES.EMPLOYEE && String(lead.assignedTo) !== String(req.user._id)) {
+    if (isAssignedOnlyUser(req.user) && String(lead.assignedTo) !== String(req.user._id)) {
       return res.status(403).json({ success: false, message: 'Not authorized to update status for this lead.' });
     }
 
@@ -899,7 +910,7 @@ const exportLeadsCSV = async (req, res, next) => {
 
     const query = { organizationId: req.organizationId };
 
-    if (req.user.role === ROLES.EMPLOYEE) {
+    if (isAssignedOnlyUser(req.user)) {
       query.assignedTo = req.user._id;
     } else if (assignedTo) {
       query.assignedTo = assignedTo;

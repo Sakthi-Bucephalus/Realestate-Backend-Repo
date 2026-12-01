@@ -119,6 +119,7 @@ app.use('/api/notifications', notificationRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/meta', metaRoutes);
+app.use('/api/superadmin', require('./routes/superadmin'));
 
 // 404 Handler for undefined API routes
 app.use('/api/*', (req, res) => {

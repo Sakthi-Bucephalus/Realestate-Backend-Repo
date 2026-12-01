@@ -1,0 +1,256 @@
+const Subscription = require('../../models/Subscription');
+const Organization = require('../../models/Organization');
+const SuperAdminAuditLog = require('../../models/SuperAdminAuditLog');
+
+const logAudit = async (adminId, adminName, action, targetOrgId, details = {}, req = null) => {
+  try {
+    await SuperAdminAuditLog.create({
+      superAdminId: adminId,
+      superAdminName: adminName || 'Super Admin',
+      action,
+      targetOrganizationId: targetOrgId,
+      entityType: 'Subscription',
+      entityId: String(targetOrgId || ''),
+      details,
+      ipAddress: req?.ip || '',
+      userAgent: req?.headers ? req.headers['user-agent'] || '' : '',
+    });
+  } catch (err) {
+    console.error('[SuperAdminAudit] Sub log error:', err.message);
+  }
+};
+
+const getSubscriptions = async (req, res, next) => {
+  try {
+    const {
+      page = 1,
+      limit = 10,
+      status = '',
+      planName = '',
+      search = '',
+    } = req.query;
+
+    const pageNum = parseInt(page, 10) || 1;
+    const limitNum = Math.min(parseInt(limit, 10) || 10, 100);
+    const skip = (pageNum - 1) * limitNum;
+
+    const query = {};
+    if (status) query.status = status;
+    if (planName) query.planName = planName;
+
+    if (search) {
+      const matchingOrgs = await Organization.find({
+        $or: [{ name: new RegExp(search, 'i') }, { email: new RegExp(search, 'i') }],
+      }).select('_id');
+      const orgIds = matchingOrgs.map((o) => o._id);
+      query.organizationId = { $in: orgIds };
+    }
+
+    const total = await Subscription.countDocuments(query);
+    const subscriptions = await Subscription.find(query)
+      .populate('organizationId', 'name legalName email phone isActive')
+      .populate('ownerId', 'firstName lastName email phone')
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .lean();
+
+    const enriched = subscriptions.map((sub) => {
+      const targetDate = sub.status === 'trial' ? sub.trialEndDate : sub.subscriptionEndDate || sub.trialEndDate;
+      const remainingDays = targetDate
+        ? Math.max(0, Math.ceil((new Date(targetDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
+        : 0;
+
+      return {
+        ...sub,
+        remainingDays,
+        isExpired: targetDate ? new Date(targetDate).getTime() < Date.now() : false,
+      };
+    });
+
+    return res.json({
+      success: true,
+      data: enriched,
+      pagination: {
+        page: pageNum,
+        limit: limitNum,
+        total,
+        totalPages: Math.ceil(total / limitNum),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const extendTrial = async (req, res, next) => {
+  try {
+    const { subscriptionId, additionalDays, newExpiryDate, reason } = req.body;
+
+    if (!subscriptionId) {
+      return res.status(400).json({ success: false, message: 'Subscription ID is required.' });
+    }
+
+    const sub = await Subscription.findById(subscriptionId);
+    if (!sub) {
+      return res.status(404).json({ success: false, message: 'Subscription record not found.' });
+    }
+
+    let calculatedEnd;
+    if (newExpiryDate) {
+      calculatedEnd = new Date(newExpiryDate);
+    } else if (additionalDays) {
+      const currentEnd = sub.trialEndDate && new Date(sub.trialEndDate).getTime() > Date.now()
+        ? new Date(sub.trialEndDate)
+        : new Date();
+      calculatedEnd = new Date(currentEnd.getTime() + parseInt(additionalDays, 10) * 24 * 60 * 60 * 1000);
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide either additionalDays (e.g. 15, 30) or a newExpiryDate.',
+      });
+    }
+
+    sub.trialEndDate = calculatedEnd;
+    sub.status = 'trial';
+    sub.statusHistory.unshift({
+      status: 'trial',
+      reason: reason || `Trial extended until ${calculatedEnd.toISOString().split('T')[0]}`,
+      changedBy: req.superAdmin._id,
+      changedByName: req.superAdmin.fullName,
+      changedAt: new Date(),
+    });
+
+    await sub.save();
+    await logAudit(req.superAdmin._id, req.superAdmin.fullName, 'TRIAL_EXTENDED', sub.organizationId, { additionalDays, newExpiryDate: calculatedEnd, reason }, req);
+
+    return res.json({
+      success: true,
+      message: `Trial successfully extended until ${calculatedEnd.toLocaleDateString()}.`,
+      data: sub,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const expireTrial = async (req, res, next) => {
+  try {
+    const { subscriptionId, reason } = req.body;
+
+    const sub = await Subscription.findById(subscriptionId);
+    if (!sub) {
+      return res.status(404).json({ success: false, message: 'Subscription record not found.' });
+    }
+
+    sub.status = 'expired';
+    sub.trialEndDate = new Date(Date.now() - 1000);
+    sub.statusHistory.unshift({
+      status: 'expired',
+      reason: reason || 'Trial manually expired by Super Admin',
+      changedBy: req.superAdmin._id,
+      changedByName: req.superAdmin.fullName,
+      changedAt: new Date(),
+    });
+
+    await sub.save();
+    await logAudit(req.superAdmin._id, req.superAdmin.fullName, 'TRIAL_EXPIRED', sub.organizationId, { reason }, req);
+
+    return res.json({
+      success: true,
+      message: 'Trial has been manually expired.',
+      data: sub,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const activateSubscription = async (req, res, next) => {
+  try {
+    const {
+      subscriptionId,
+      planName = 'STARTER',
+      durationMonths = 1,
+      price = 0,
+      billingCycle = 'monthly',
+      reason,
+    } = req.body;
+
+    const sub = await Subscription.findById(subscriptionId);
+    if (!sub) {
+      return res.status(404).json({ success: false, message: 'Subscription not found' });
+    }
+
+    const startDate = new Date();
+    const endDate = new Date(startDate);
+    endDate.setMonth(endDate.getMonth() + parseInt(durationMonths, 10));
+
+    sub.status = 'active';
+    sub.planName = planName;
+    sub.subscriptionStartDate = startDate;
+    sub.subscriptionEndDate = endDate;
+    sub.billingCycle = billingCycle;
+    sub.price = price;
+    sub.statusHistory.unshift({
+      status: 'active',
+      reason: reason || `Subscription activated for ${planName} (${durationMonths} month/s)`,
+      changedBy: req.superAdmin._id,
+      changedByName: req.superAdmin.fullName,
+      changedAt: new Date(),
+    });
+
+    await sub.save();
+    await logAudit(req.superAdmin._id, req.superAdmin.fullName, 'SUBSCRIPTION_ACTIVATED', sub.organizationId, { planName, durationMonths, price, billingCycle, reason }, req);
+
+    return res.json({
+      success: true,
+      message: `Subscription successfully activated for plan "${planName}" until ${endDate.toLocaleDateString()}.`,
+      data: sub,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const toggleSubscriptionStatus = async (req, res, next) => {
+  try {
+    const { subscriptionId, action, reason } = req.body;
+
+    const sub = await Subscription.findById(subscriptionId);
+    if (!sub) {
+      return res.status(404).json({ success: false, message: 'Subscription not found' });
+    }
+
+    const isSuspending = action === 'suspend';
+    sub.status = isSuspending ? 'suspended' : 'active';
+
+    sub.statusHistory.unshift({
+      status: sub.status,
+      reason: reason || `Subscription manually ${isSuspending ? 'suspended' : 'reactivated'}`,
+      changedBy: req.superAdmin._id,
+      changedByName: req.superAdmin.fullName,
+      changedAt: new Date(),
+    });
+
+    await sub.save();
+    const auditAction = isSuspending ? 'SUBSCRIPTION_SUSPENDED' : 'SUBSCRIPTION_REACTIVATED';
+    await logAudit(req.superAdmin._id, req.superAdmin.fullName, auditAction, sub.organizationId, { action, reason }, req);
+
+    return res.json({
+      success: true,
+      message: `Subscription successfully ${isSuspending ? 'suspended' : 'reactivated'}.`,
+      data: sub,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+module.exports = {
+  getSubscriptions,
+  extendTrial,
+  expireTrial,
+  activateSubscription,
+  toggleSubscriptionStatus,
+};

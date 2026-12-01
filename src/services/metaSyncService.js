@@ -5,6 +5,7 @@ const Notification = require('../models/Notification');
 const User = require('../models/User');
 const { ROLES } = require('../constants/roles');
 const { decrypt } = require('../utils/crypto');
+const { resolveOwnerIdForOrg } = require('../utils/ownerContext');
 const metaService = require('./metaService');
 const { broadcastToOrganization } = require('./realtimeService');
 
@@ -52,62 +53,139 @@ const processWebhookLeadgenEntry = async ({ pageId, formId, leadgenId, createdTi
     return null;
   }
 
-  // 1. Check idempotency: avoid processing duplicate webhooks
-  let eventRecord = await MetaWebhookEvent.findOne({ pageId, leadgenId });
+  const pageIdStr = String(pageId).trim();
+  const leadgenIdStr = String(leadgenId).trim();
+  const formIdStr = formId ? String(formId).trim() : '';
+
+  // 1. Identify the active MetaConnection owning this Facebook Page
+  const connection = await MetaConnection.findOne({
+    'selectedPages.pageId': pageIdStr,
+    status: { $ne: 'DISCONNECTED' },
+  })
+    .sort({ updatedAt: -1 })
+    .select('+selectedPages.encryptedPageAccessToken');
+
+  if (!connection) {
+    const msg = `No active Meta integration found for Facebook Page ID ${pageIdStr}`;
+    console.warn(`[MetaSync] ${msg}`);
+    let orphanEvent = await MetaWebhookEvent.findOne({
+      pageId: pageIdStr,
+      leadgenId: leadgenIdStr,
+      organizationId: null,
+    });
+    if (!orphanEvent) {
+      await MetaWebhookEvent.create({
+        organizationId: null,
+        ownerId: null,
+        pageId: pageIdStr,
+        formId: formIdStr,
+        leadgenId: leadgenIdStr,
+        adId: adId ? String(adId) : '',
+        eventId: eventId || `ev_${leadgenIdStr}_${Date.now()}`,
+        status: 'FAILED',
+        attemptCount: 1,
+        errorMessage: msg,
+        receivedAt: new Date(),
+      });
+    } else {
+      orphanEvent.status = 'FAILED';
+      orphanEvent.attemptCount += 1;
+      orphanEvent.errorMessage = msg;
+      await orphanEvent.save();
+    }
+    return null;
+  }
+
+  const ownerId = connection.ownerId || (await resolveOwnerIdForOrg(connection.organizationId, connection.connectedBy));
+  if (!connection.ownerId && ownerId) {
+    connection.ownerId = ownerId;
+  }
+
+  // 2. Check tenant-scoped idempotency: avoid processing duplicate webhooks
+  let eventRecord = await MetaWebhookEvent.findOne({
+    pageId: pageIdStr,
+    leadgenId: leadgenIdStr,
+    $or: [{ organizationId: connection.organizationId }, { organizationId: null }],
+  });
+
   if (eventRecord && ['PROCESSED', 'PROCESSING'].includes(eventRecord.status)) {
-    console.log(`[MetaSync] Idempotent skip: Lead ${leadgenId} on page ${pageId} already ${eventRecord.status}`);
+    console.log(`[MetaSync] Idempotent skip: Lead ${leadgenIdStr} on page ${pageIdStr} already ${eventRecord.status}`);
     return { skipped: true, reason: 'Already processed' };
   }
 
   if (!eventRecord) {
     eventRecord = await MetaWebhookEvent.create({
-      pageId,
-      formId: formId || '',
-      leadgenId,
-      adId: adId || '',
-      eventId: eventId || `ev_${leadgenId}_${Date.now()}`,
+      organizationId: connection.organizationId,
+      ownerId,
+      pageId: pageIdStr,
+      formId: formIdStr,
+      leadgenId: leadgenIdStr,
+      adId: adId ? String(adId) : '',
+      eventId: eventId || `ev_${leadgenIdStr}_${Date.now()}`,
       status: 'PROCESSING',
+      attemptCount: 1,
       receivedAt: new Date(),
     });
   } else {
+    eventRecord.organizationId = connection.organizationId;
+    eventRecord.ownerId = ownerId;
     eventRecord.status = 'PROCESSING';
     eventRecord.attemptCount += 1;
     await eventRecord.save();
   }
 
   try {
-    // 2. Find matching MetaConnection for this Facebook Page
-    const connection = await MetaConnection.findOne({
-      'selectedPages.pageId': pageId,
-      status: { $ne: 'DISCONNECTED' },
-    }).select('+selectedPages.encryptedPageAccessToken');
-
-    if (!connection) {
-      const msg = `No active Meta integration found for Facebook Page ID ${pageId}`;
-      console.warn(`[MetaSync] ${msg}`);
-      eventRecord.status = 'FAILED';
-      eventRecord.errorMessage = msg;
-      await eventRecord.save();
-      return null;
+    // 3. Locate page, validate owner selection toggles, and decrypt Page Access Token
+    const pageConfig = connection.selectedPages.find((p) => String(p.pageId) === pageIdStr);
+    if (!pageConfig || !pageConfig.encryptedPageAccessToken) {
+      throw new Error(`Page Access Token not found for page ${pageIdStr}`);
     }
 
-    eventRecord.organizationId = connection.organizationId;
-    await eventRecord.save();
+    if (pageConfig.isSelected === false) {
+      eventRecord.status = 'PROCESSED';
+      eventRecord.processedAt = new Date();
+      eventRecord.errorMessage = 'Skipped: Page tracking disabled by owner';
+      await eventRecord.save();
+      return { skipped: true, reason: 'Page tracking disabled' };
+    }
 
-    // 3. Locate page and decrypt Page Access Token
-    const pageConfig = connection.selectedPages.find((p) => p.pageId === pageId);
-    if (!pageConfig || !pageConfig.encryptedPageAccessToken) {
-      throw new Error(`Page Access Token not found for page ${pageId}`);
+    const matchedFormConfig = (pageConfig.forms || []).find(
+      (f) => formIdStr && String(f.formId) === formIdStr
+    );
+    if (matchedFormConfig && matchedFormConfig.isSelected === false) {
+      eventRecord.status = 'PROCESSED';
+      eventRecord.processedAt = new Date();
+      eventRecord.errorMessage = 'Skipped: Lead Form tracking disabled by owner';
+      await eventRecord.save();
+      return { skipped: true, reason: 'Form tracking disabled' };
     }
 
     const pageAccessToken = decrypt(pageConfig.encryptedPageAccessToken);
     if (!pageAccessToken) {
-      throw new Error(`Failed to decrypt Page Access Token for page ${pageId}`);
+      connection.healthStatus = 'ERROR';
+      connection.lastSyncStatus = 'FAILED';
+      connection.lastSyncMessage = `Failed to decrypt Page Access Token for page ${pageIdStr}`;
+      await connection.save();
+      throw new Error(`Failed to decrypt Page Access Token for page ${pageIdStr}`);
     }
 
-    // 4. Fetch actual lead details from Meta Graph API
-    console.log(`[MetaSync] Fetching lead details from Meta Graph API for leadgen_id: ${leadgenId}`);
-    const rawLead = await metaService.getLeadDetails(leadgenId, pageAccessToken);
+    // 4. Fetch actual lead details from Meta Graph API using this Owner's Page Access Token
+    console.log(`[MetaSync] Fetching lead details from Meta Graph API for leadgen_id: ${leadgenIdStr} (org=${connection.organizationId})`);
+    let rawLead;
+    try {
+      rawLead = await metaService.getLeadDetails(leadgenIdStr, pageAccessToken);
+    } catch (apiErr) {
+      if (apiErr.isTokenError) {
+        connection.status = 'NEEDS_REAUTHORIZATION';
+        connection.healthStatus = 'NEEDS_REAUTHORIZATION';
+        connection.healthDetails = apiErr.message;
+        connection.lastSyncStatus = 'FAILED';
+        connection.lastSyncMessage = apiErr.message;
+        connection.lastErrorMessage = apiErr.message;
+        await connection.save();
+      }
+      throw apiErr;
+    }
 
     // 5. Parse and normalize lead attributes
     const parsed = metaService.parseLeadData(rawLead);
@@ -115,38 +193,44 @@ const processWebhookLeadgenEntry = async ({ pageId, formId, leadgenId, createdTi
     // Enrich with Page and Form names from config if available
     const pageName = pageConfig.pageName || parsed.metaPageName || 'Facebook Page';
     let formName = parsed.metaFormName || '';
-    if (!formName && formId && pageConfig.forms) {
-      const matchedForm = pageConfig.forms.find((f) => f.formId === formId);
+    if (!formName && formIdStr && pageConfig.forms) {
+      const matchedForm = pageConfig.forms.find((f) => String(f.formId) === formIdStr);
       if (matchedForm) formName = matchedForm.formName;
     }
     if (!formName && parsed.metaFormId && pageConfig.forms) {
-      const matchedForm = pageConfig.forms.find((f) => f.formId === parsed.metaFormId);
+      const matchedForm = pageConfig.forms.find((f) => String(f.formId) === String(parsed.metaFormId));
       if (matchedForm) formName = matchedForm.formName;
     }
 
-    parsed.metaPageId = pageId;
+    parsed.metaPageId = pageIdStr;
     parsed.metaPageName = pageName;
     parsed.metaFormName = formName || 'Lead Ad Form';
 
-    // 6. Check if lead already exists in CRM by metaLeadId or phone
-    const targetMetaLeadId = parsed.metaLeadId ? String(parsed.metaLeadId).trim() : String(leadgenId).trim();
+    // 6. Check if lead already exists in THIS Owner's CRM workspace by metaLeadId
+    // Only fall back to phone match against non-Meta leads (or leads without metaLeadId) and never on Meta dummy test data
+    const targetMetaLeadId = parsed.metaLeadId ? String(parsed.metaLeadId).trim() : leadgenIdStr;
+    const isRealPhone =
+      Boolean(parsed.phone) &&
+      parsed.phone !== 'N/A' &&
+      !String(parsed.phone).toLowerCase().includes('dummy data');
 
     let lead = await Lead.findOne({
       organizationId: connection.organizationId,
       metaLeadId: targetMetaLeadId,
     });
 
-    if (!lead && parsed.phone && parsed.phone !== 'N/A') {
+    if (!lead && isRealPhone) {
       lead = await Lead.findOne({
         organizationId: connection.organizationId,
         phone: parsed.phone,
+        $or: [{ metaLeadId: null }, { metaLeadId: '' }],
       });
     }
 
     let isNewlyCreated = false;
 
     if (!lead) {
-      // Pick default sales assignee (or owner/first employee)
+      // Pick default sales assignee within THIS Owner's organization (or owner/first employee)
       let defaultAssignee = null;
       const salesExecutive = await User.findOne({
         organizationId: connection.organizationId,
@@ -157,11 +241,7 @@ const processWebhookLeadgenEntry = async ({ pageId, formId, leadgenId, createdTi
       if (salesExecutive) {
         defaultAssignee = salesExecutive._id;
       } else {
-        const owner = await User.findOne({
-          organizationId: connection.organizationId,
-          role: ROLES.OWNER,
-        }).select('_id');
-        if (owner) defaultAssignee = owner._id;
+        defaultAssignee = ownerId || connection.connectedBy;
       }
 
       const leadCode = await generateLeadCode(connection.organizationId);
@@ -169,8 +249,9 @@ const processWebhookLeadgenEntry = async ({ pageId, formId, leadgenId, createdTi
       try {
         lead = await Lead.create({
           organizationId: connection.organizationId,
+          ownerId,
           leadCode,
-          name: parsed.name,
+          name: String(parsed.name || 'Meta Lead').slice(0, 120),
           phone: parsed.phone,
           email: parsed.email,
           preferredLocation: parsed.preferredLocation,
@@ -182,32 +263,32 @@ const processWebhookLeadgenEntry = async ({ pageId, formId, leadgenId, createdTi
           status: 'New',
           assignedTo: defaultAssignee,
           metaLeadId: targetMetaLeadId,
-        metaPageId: parsed.metaPageId,
-        metaPageName: parsed.metaPageName,
-        metaFormId: parsed.metaFormId,
-        metaFormName: parsed.metaFormName,
-        metaCampaignId: parsed.metaCampaignId,
-        metaCampaignName: parsed.metaCampaignName,
-        metaAdSetId: parsed.metaAdSetId,
-        metaAdSetName: parsed.metaAdSetName,
-        metaAdId: parsed.metaAdId,
-        metaAdName: parsed.metaAdName,
-        metaPlatform: parsed.metaPlatform,
-        formAnswers: parsed.formAnswers,
-        metaRawData: parsed.metaRawData,
-        metaCreatedAt: parsed.metaCreatedAt,
-        isNewLead: true,
-        syncSource: 'WEBHOOK',
-        syncStatus: 'SUCCESS',
-        history: [
-          {
-            action: 'Lead Received from Meta Lead Ads',
-            note: `Auto-captured via webhook from Page "${pageName}" (Campaign: ${parsed.metaCampaignName || 'Organic'})`,
-            performedBy: connection.connectedBy,
-            newStatus: 'New',
-            timestamp: new Date(),
-          },
-        ],
+          metaPageId: parsed.metaPageId,
+          metaPageName: parsed.metaPageName,
+          metaFormId: parsed.metaFormId || formIdStr,
+          metaFormName: parsed.metaFormName,
+          metaCampaignId: parsed.metaCampaignId,
+          metaCampaignName: parsed.metaCampaignName,
+          metaAdSetId: parsed.metaAdSetId,
+          metaAdSetName: parsed.metaAdSetName,
+          metaAdId: parsed.metaAdId,
+          metaAdName: parsed.metaAdName,
+          metaPlatform: parsed.metaPlatform,
+          formAnswers: parsed.formAnswers,
+          metaRawData: parsed.metaRawData,
+          metaCreatedAt: parsed.metaCreatedAt,
+          isNewLead: true,
+          syncSource: 'WEBHOOK',
+          syncStatus: 'SUCCESS',
+          history: [
+            {
+              action: 'Lead Received from Meta Lead Ads',
+              note: `Auto-captured via webhook from Page "${pageName}" (Campaign: ${parsed.metaCampaignName || 'Organic'})`,
+              performedBy: ownerId || connection.connectedBy,
+              newStatus: 'New',
+              timestamp: new Date(),
+            },
+          ],
         });
 
         isNewlyCreated = true;
@@ -230,33 +311,39 @@ const processWebhookLeadgenEntry = async ({ pageId, formId, leadgenId, createdTi
       }
 
       if (isNewlyCreated && lead) {
-        // 7. Dispatch in-app notification to assigned user and admins
-      const notifyRecipients = await User.find({
-        organizationId: connection.organizationId,
-        $or: [{ _id: defaultAssignee }, { role: { $in: [ROLES.OWNER, ROLES.ADMIN] } }],
-        isActive: true,
-      }).select('_id email');
-
-      for (const recipient of notifyRecipients) {
-        await Notification.create({
+        // 7. Dispatch in-app notification to assigned user and org admins/owners
+        const notifyRecipients = await User.find({
           organizationId: connection.organizationId,
-          recipientId: recipient._id,
-          title: `New Meta Lead: ${lead.name}`,
-          message: `Received via Meta Lead Ads form "${parsed.metaFormName}" (${lead.phone})`,
-          type: 'system_alert',
-          linkUrl: `/leads?id=${lead._id}`,
-          metadata: {
-            leadId: lead._id,
-            metaLeadId: parsed.metaLeadId,
-            source: 'Meta Lead Ads',
-          },
-        });
-      }
+          $or: [
+            { _id: defaultAssignee },
+            { role: { $in: [ROLES.OWNER, ROLES.MANAGING_DIRECTOR, ROLES.ADMIN] } },
+          ],
+          isActive: true,
+        }).select('_id email');
 
-        console.log(`[MetaSync] Successfully created Lead ${lead.leadCode} (${lead.name})`);
+        for (const recipient of notifyRecipients) {
+          await Notification.create({
+            organizationId: connection.organizationId,
+            recipientId: recipient._id,
+            title: `New Meta Lead: ${lead.name}`,
+            message: `Received via Meta Lead Ads form "${parsed.metaFormName}" (${lead.phone})`,
+            type: 'system_alert',
+            linkUrl: `/leads?id=${lead._id}`,
+            metadata: {
+              leadId: lead._id,
+              metaLeadId: parsed.metaLeadId,
+              source: 'Meta Lead Ads',
+            },
+          });
+        }
+
+        console.log(`[MetaSync] Successfully created Lead ${lead.leadCode} (${lead.name}) in org ${connection.organizationId}`);
       }
     } else {
       // Update existing record with latest campaign / form answers
+      if (!lead.ownerId && ownerId) {
+        lead.ownerId = ownerId;
+      }
       lead.metaCampaignName = parsed.metaCampaignName || lead.metaCampaignName;
       lead.metaAdName = parsed.metaAdName || lead.metaAdName;
       lead.formAnswers = parsed.formAnswers.length > 0 ? parsed.formAnswers : lead.formAnswers;
@@ -270,16 +357,26 @@ const processWebhookLeadgenEntry = async ({ pageId, formId, leadgenId, createdTi
     eventRecord.errorMessage = '';
     await eventRecord.save();
 
-    // 9. Update Connection metrics
-    connection.lastSyncAt = new Date();
+    // 9. Update Connection & Page/Form metrics
+    const syncTimestamp = new Date();
+    pageConfig.lastSyncedAt = syncTimestamp;
+    const syncedForm = (pageConfig.forms || []).find(
+      (f) => String(f.formId) === String(parsed.metaFormId || formIdStr)
+    );
+    if (syncedForm) {
+      syncedForm.lastSyncedAt = syncTimestamp;
+    }
+
+    connection.lastSyncAt = syncTimestamp;
     connection.lastSyncStatus = 'SUCCESS';
     connection.lastSyncMessage = `Synchronized lead ${lead.name} via webhook`;
+    connection.lastErrorMessage = '';
     if (isNewlyCreated) {
       connection.totalLeadsImported = (connection.totalLeadsImported || 0) + 1;
     }
     await connection.save();
 
-    // 10. Broadcast Real-time SSE event to all connected CRM clients in this org
+    // 10. Broadcast Real-time SSE event strictly to connected CRM clients in THIS org
     broadcastToOrganization(connection.organizationId, 'new_lead', {
       lead: {
         _id: lead._id,
@@ -300,9 +397,9 @@ const processWebhookLeadgenEntry = async ({ pageId, formId, leadgenId, createdTi
       message: `New Lead: ${lead.name} from Meta Lead Ads`,
     });
 
-    return { success: true, lead, isNewlyCreated };
+    return { success: true, lead, isNewlyCreated, organizationId: connection.organizationId, ownerId };
   } catch (err) {
-    console.error(`[MetaSync] Error processing leadgen entry ${leadgenId}:`, err);
+    console.error(`[MetaSync] Error processing leadgen entry ${leadgenIdStr}:`, err.message);
     eventRecord.status = 'FAILED';
     eventRecord.errorMessage = err.message;
     await eventRecord.save();
@@ -311,49 +408,76 @@ const processWebhookLeadgenEntry = async ({ pageId, formId, leadgenId, createdTi
 };
 
 /**
- * Synchronize / Import existing historical leads from a Meta Form
+ * Synchronize / Import existing historical leads from a Meta Form (strictly isolated to Owner's pages & forms)
  */
-const syncFormLeads = async (organizationId, formId, limit = 50) => {
+const syncFormLeads = async (organizationId, formId, limit = 50, pageId = null) => {
+  const formIdStr = String(formId).trim();
   const connection = await MetaConnection.findOne({
     organizationId,
     status: { $ne: 'DISCONNECTED' },
   }).select('+selectedPages.encryptedPageAccessToken');
 
   if (!connection) {
-    throw new Error('No active Meta connection found for this organization');
+    const err = new Error('No active Meta connection found for this organization');
+    err.statusCode = 400;
+    throw err;
   }
 
-  // Find page that contains this form
+  const ownerId = connection.ownerId || (await resolveOwnerIdForOrg(organizationId, connection.connectedBy));
+  if (!connection.ownerId && ownerId) {
+    connection.ownerId = ownerId;
+  }
+
+  // Strictly locate the authorized Facebook Page that owns this Lead Form
   let targetPage = null;
   let formMeta = null;
 
   for (const page of connection.selectedPages) {
-    if (page.forms && page.forms.some((f) => f.formId === formId)) {
+    if (pageId && String(page.pageId) !== String(pageId)) {
+      continue;
+    }
+    if (page.forms && page.forms.some((f) => String(f.formId) === formIdStr)) {
       targetPage = page;
-      formMeta = page.forms.find((f) => f.formId === formId);
+      formMeta = page.forms.find((f) => String(f.formId) === formIdStr);
       break;
     }
   }
 
-  // If not found in forms array, use first active page with token
-  if (!targetPage && connection.selectedPages.length > 0) {
-    targetPage = connection.selectedPages[0];
-  }
-
   if (!targetPage) {
-    throw new Error('No Facebook Page configured for lead synchronization');
+    const err = new Error('Lead Form does not belong to any authorized Facebook Page for this workspace. Please refresh Pages and Forms first.');
+    err.statusCode = 404;
+    throw err;
   }
 
   const pageAccessToken = decrypt(targetPage.encryptedPageAccessToken);
   if (!pageAccessToken) {
-    throw new Error('Unable to decrypt Page Access Token for Meta synchronization');
+    const err = new Error('Unable to decrypt Page Access Token for Meta synchronization');
+    err.statusCode = 400;
+    throw err;
   }
 
-  console.log(`[MetaSync] Fetching leads for form ${formId} from Meta Graph API...`);
-  const rawLeads = await metaService.getFormLeads(formId, pageAccessToken, limit);
+  console.log(`[MetaSync] Fetching leads for form ${formIdStr} (org=${organizationId}) from Meta Graph API...`);
+  let rawLeads;
+  try {
+    rawLeads = await metaService.getFormLeads(formIdStr, pageAccessToken, limit);
+  } catch (apiErr) {
+    if (apiErr.isTokenError) {
+      connection.status = 'NEEDS_REAUTHORIZATION';
+      connection.healthStatus = 'NEEDS_REAUTHORIZATION';
+      connection.healthDetails = apiErr.message;
+      connection.lastSyncStatus = 'FAILED';
+      connection.lastSyncMessage = apiErr.message;
+      connection.lastErrorMessage = apiErr.message;
+      await connection.save();
+      apiErr.statusCode = 401;
+    }
+    throw apiErr;
+  }
 
   let newlyCreated = 0;
   let existingUpdated = 0;
+  let failedCount = 0;
+  const syncErrors = [];
 
   for (const rawLead of rawLeads) {
     try {
@@ -363,8 +487,12 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
       parsed.metaFormName = formMeta?.formName || 'Lead Form';
 
       const leadIdStr = parsed.metaLeadId ? String(parsed.metaLeadId).trim() : null;
+      const isRealPhone =
+        Boolean(parsed.phone) &&
+        parsed.phone !== 'N/A' &&
+        !String(parsed.phone).toLowerCase().includes('dummy data');
 
-      // 1. Check if lead already exists in CRM by metaLeadId
+      // 1. Check if lead already exists in THIS Owner's CRM by metaLeadId
       let lead = null;
       if (leadIdStr) {
         lead = await Lead.findOne({
@@ -373,11 +501,12 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
         });
       }
 
-      // If not found by metaLeadId, also check by phone within tenant if phone is valid
-      if (!lead && parsed.phone && parsed.phone !== 'N/A') {
+      // Only match by phone if the existing CRM lead has no metaLeadId (never merge two distinct Meta lead submissions)
+      if (!lead && isRealPhone) {
         lead = await Lead.findOne({
           organizationId,
           phone: parsed.phone,
+          $or: [{ metaLeadId: null }, { metaLeadId: '' }],
         });
       }
 
@@ -385,7 +514,6 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
         let createdLead = null;
         let attempts = 0;
 
-        // Try creating lead; if leadCode or metaLeadId collision happens, handle gracefully
         while (!createdLead && attempts < 3) {
           attempts += 1;
           const leadCode = await generateLeadCode(organizationId);
@@ -393,8 +521,9 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
           try {
             createdLead = await Lead.create({
               organizationId,
+              ownerId,
               leadCode,
-              name: parsed.name,
+              name: String(parsed.name || 'Meta Lead').slice(0, 120),
               phone: parsed.phone,
               email: parsed.email,
               preferredLocation: parsed.preferredLocation,
@@ -404,11 +533,11 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
               source: 'Meta Lead Ads',
               priority: 'High',
               status: 'New',
-              assignedTo: connection.connectedBy,
+              assignedTo: ownerId || connection.connectedBy,
               metaLeadId: leadIdStr,
               metaPageId: parsed.metaPageId,
               metaPageName: parsed.metaPageName,
-              metaFormId: parsed.metaFormId || formId,
+              metaFormId: parsed.metaFormId || formIdStr,
               metaFormName: parsed.metaFormName,
               metaCampaignId: parsed.metaCampaignId,
               metaCampaignName: parsed.metaCampaignName,
@@ -427,7 +556,7 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
                 {
                   action: 'Lead Imported from Meta',
                   note: `Initial import from form "${parsed.metaFormName}"`,
-                  performedBy: connection.connectedBy,
+                  performedBy: ownerId || connection.connectedBy,
                   newStatus: 'New',
                   timestamp: new Date(),
                 },
@@ -438,13 +567,16 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
             if (createErr.code === 11000) {
               console.warn(`[MetaSync] Duplicate key detected on attempt ${attempts}:`, createErr.keyValue || createErr.message);
 
-              // Check if another webhook or process already created the lead with this metaLeadId or phone
               let existingCollidedLead = null;
               if (leadIdStr) {
                 existingCollidedLead = await Lead.findOne({ organizationId, metaLeadId: leadIdStr });
               }
-              if (!existingCollidedLead && parsed.phone && parsed.phone !== 'N/A') {
-                existingCollidedLead = await Lead.findOne({ organizationId, phone: parsed.phone });
+              if (!existingCollidedLead && isRealPhone) {
+                existingCollidedLead = await Lead.findOne({
+                  organizationId,
+                  phone: parsed.phone,
+                  $or: [{ metaLeadId: null }, { metaLeadId: '' }],
+                });
               }
 
               if (existingCollidedLead) {
@@ -455,14 +587,15 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
                 existingUpdated += 1;
                 break;
               }
-              // If collision was on leadCode, next iteration of while loop will pick fresh leadCode
             } else {
               throw createErr;
             }
           }
         }
       } else {
-        // Update existing lead record with fresh formAnswers and campaign data
+        if (!lead.ownerId && ownerId) {
+          lead.ownerId = ownerId;
+        }
         lead.formAnswers = parsed.formAnswers.length > 0 ? parsed.formAnswers : lead.formAnswers;
         lead.metaCampaignName = parsed.metaCampaignName || lead.metaCampaignName;
         lead.metaAdName = parsed.metaAdName || lead.metaAdName;
@@ -473,22 +606,34 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
         existingUpdated += 1;
       }
     } catch (singleLeadErr) {
+      failedCount += 1;
+      syncErrors.push(singleLeadErr.message);
       console.error('[MetaSync] Error syncing individual lead:', singleLeadErr.message);
     }
   }
 
-  // Update connection sync info
-  connection.lastSyncAt = new Date();
-  connection.lastSyncStatus = 'SUCCESS';
-  connection.lastSyncMessage = `Imported ${newlyCreated} new leads (${existingUpdated} existing) from form`;
-  connection.totalLeadsImported = (connection.totalLeadsImported || 0) + newlyCreated;
+  // Update connection, page, and form sync info
+  const syncTimestamp = new Date();
+  if (formMeta) {
+    formMeta.lastSyncedAt = syncTimestamp;
+  }
+  targetPage.lastSyncedAt = syncTimestamp;
+  connection.lastSyncAt = syncTimestamp;
+  connection.lastSyncStatus = failedCount > 0 && newlyCreated === 0 && existingUpdated === 0 ? 'FAILED' : 'SUCCESS';
+  connection.lastSyncMessage = failedCount > 0
+    ? `Imported ${newlyCreated} new, ${existingUpdated} existing, ${failedCount} failed`
+    : `Imported ${newlyCreated} new leads (${existingUpdated} existing) from form`;
+  connection.lastErrorMessage = syncErrors[0] || '';
+  const totalInCrm = await Lead.countDocuments({ organizationId, source: 'Meta Lead Ads' });
+  connection.totalLeadsImported = Math.max((connection.totalLeadsImported || 0) + newlyCreated, totalInCrm);
   await connection.save();
 
-  // Broadcast sync event to frontend
+  // Broadcast sync event to frontend strictly within this organization
   broadcastToOrganization(organizationId, 'leads_synced', {
-    formId,
+    formId: formIdStr,
     newlyCreated,
     existingUpdated,
+    failedCount,
     totalFetched: rawLeads.length,
   });
 
@@ -496,11 +641,77 @@ const syncFormLeads = async (organizationId, formId, limit = 50) => {
     totalFetched: rawLeads.length,
     newlyCreated,
     existingUpdated,
+    failedCount,
+    errors: syncErrors,
+  };
+};
+
+/**
+ * Reconcile / import historical leads across ALL selected Pages & Lead Forms in an organization
+ */
+const syncAllForms = async (organizationId, limitPerForm = 50) => {
+  const connection = await MetaConnection.findOne({
+    organizationId,
+    status: { $ne: 'DISCONNECTED' },
+  }).lean();
+
+  if (!connection) {
+    const err = new Error('No active Meta connection found for this organization');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let formsSynced = 0;
+  let totalFetched = 0;
+  let newlyCreated = 0;
+  let existingUpdated = 0;
+  let failedCount = 0;
+  const perForm = [];
+
+  for (const page of connection.selectedPages || []) {
+    if (page.isSelected === false) continue;
+    for (const form of page.forms || []) {
+      if (form.isSelected === false) continue;
+      formsSynced += 1;
+      try {
+        const res = await syncFormLeads(organizationId, form.formId, limitPerForm, page.pageId);
+        totalFetched += res.totalFetched || 0;
+        newlyCreated += res.newlyCreated || 0;
+        existingUpdated += res.existingUpdated || 0;
+        failedCount += res.failedCount || 0;
+        perForm.push({
+          pageId: page.pageId,
+          pageName: page.pageName,
+          formId: form.formId,
+          formName: form.formName,
+          ...res,
+        });
+      } catch (formErr) {
+        failedCount += 1;
+        perForm.push({
+          pageId: page.pageId,
+          pageName: page.pageName,
+          formId: form.formId,
+          formName: form.formName,
+          error: formErr.message,
+        });
+      }
+    }
+  }
+
+  return {
+    formsSynced,
+    totalFetched,
+    newlyCreated,
+    existingUpdated,
+    failedCount,
+    perForm,
   };
 };
 
 module.exports = {
   processWebhookLeadgenEntry,
   syncFormLeads,
+  syncAllForms,
   generateLeadCode,
 };

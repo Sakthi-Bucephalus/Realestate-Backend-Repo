@@ -99,6 +99,12 @@ const LeadSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    ownerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
     leadCode: {
       type: String,
       required: true,

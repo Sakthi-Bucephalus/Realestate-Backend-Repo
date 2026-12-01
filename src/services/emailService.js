@@ -10,6 +10,9 @@ const createTransporter = (smtpConfig) => {
         user: smtpConfig.user,
         pass: smtpConfig.pass,
       },
+      tls: {
+        rejectUnauthorized: false,
+      },
     });
   }
 
@@ -26,6 +29,9 @@ const createTransporter = (smtpConfig) => {
       auth: {
         user: envUser,
         pass: envPass,
+      },
+      tls: {
+        rejectUnauthorized: false,
       },
     });
   }
@@ -112,7 +118,12 @@ const sendEmail = async ({ to, subject, html, text, smtpConfig = null }) => {
     });
     return info;
   } catch (err) {
-    console.warn('[EmailService] SMTP delivery failed, falling back to simulated dispatch:', err.message);
+    console.warn('[EmailService] SMTP delivery failed, falling back to console dispatch:', err.message);
+    console.log(`\n=================== OTP DISPATCH FALLBACK ===================`);
+    console.log(`To: ${to}`);
+    console.log(`Subject: ${subject}`);
+    console.log(`Content: ${text || subject}`);
+    console.log(`============================================================\n`);
     return {
       messageId: `simulated-fallback-${Date.now()}`,
       simulated: true,
@@ -123,17 +134,20 @@ const sendEmail = async ({ to, subject, html, text, smtpConfig = null }) => {
 };
 
 // Specialized email dispatchers
-const sendOtpEmail = async ({ to, otp, userName = 'Valued User', smtpConfig = null }) => {
-  const subject = `EstateFlow Verification Code: ${otp}`;
+const sendOtpEmail = async ({ to, otp, userName = 'Valued User', smtpConfig = null, purpose = 'registration', expiresInMinutes = 10 }) => {
+  const subject = `Your Verification Code: ${otp} - EstateFlow`;
   const contentHtml = `
-    <h2 style="color: #262626; margin-top: 0;">Verification Code</h2>
-    <p style="color: #737373; font-size: 14px; line-height: 1.5;">
+    <h2 style="color: #262626; margin-top: 0; font-size: 20px;">Email Verification Code</h2>
+    <p style="color: #525252; font-size: 14px; line-height: 1.6;">
       Hello <strong>${userName}</strong>,<br />
-      Please use the following single-use verification code to complete your EstateFlow authentication.
+      Thank you for registering. Please use the following 6-digit verification code to complete your ${purpose}:
     </p>
-    <div class="otp-badge">${otp}</div>
-    <p style="color: #737373; font-size: 13px;">
-      This code expires in <strong>5 minutes</strong>. Never share this code with anyone.
+    <div class="otp-badge" style="letter-spacing: 10px; font-size: 34px; font-weight: 800; color: #8C671D; background: #FCF8EF; border: 2px dashed #B88A2E; border-radius: 8px; text-align: center; padding: 18px 0; margin: 24px 0;">
+      ${otp}
+    </div>
+    <p style="color: #737373; font-size: 13px; line-height: 1.5;">
+      &#9201; This verification code expires in <strong>${expiresInMinutes} minutes</strong>.<br />
+      If you did not request this registration, please disregard this email.
     </p>
   `;
 
@@ -146,7 +160,7 @@ const sendOtpEmail = async ({ to, otp, userName = 'Valued User', smtpConfig = nu
     to,
     subject,
     html,
-    text: `Your EstateFlow verification code is ${otp}. Valid for 5 minutes.`,
+    text: `Your EstateFlow verification code is ${otp}. Valid for ${expiresInMinutes} minutes.`,
     smtpConfig,
   });
 };

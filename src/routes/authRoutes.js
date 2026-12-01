@@ -6,6 +6,9 @@ const { requireAuth } = require('../middleware/auth');
 // Public endpoints
 router.get('/check-setup', authController.checkSetup);
 router.post('/register', authController.register);
+router.post('/register-send-otp', authController.registerSendOtp);
+router.post('/register-verify-otp', authController.registerVerifyOtp);
+router.post('/register-resend-otp', authController.registerResendOtp);
 
 // Initial MD Registration with Email OTP
 router.post('/register-md', authController.registerInitialMD);

@@ -50,14 +50,28 @@ const MetaPageConfigSchema = new mongoose.Schema(
     // Encrypted AES-256-GCM token format: iv:authTag:encryptedData
     encryptedPageAccessToken: {
       type: String,
-      required: true,
+      required: false,
+      default: '',
       select: false, // Protected from casual projections
     },
     isSubscribedToWebhook: {
       type: Boolean,
       default: false,
     },
+    webhookSubscriptionStatus: {
+      type: String,
+      enum: ['SUBSCRIBED', 'NOT_SUBSCRIBED', 'FAILED'],
+      default: 'NOT_SUBSCRIBED',
+    },
     webhookSubscribedAt: {
+      type: Date,
+      default: null,
+    },
+    lastWebhookError: {
+      type: String,
+      default: '',
+    },
+    lastSyncedAt: {
       type: Date,
       default: null,
     },
@@ -77,6 +91,12 @@ const MetaConnectionSchema = new mongoose.Schema(
       ref: 'Organization',
       required: true,
       unique: true,
+      index: true,
+    },
+    ownerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
       index: true,
     },
     connectedBy: {
@@ -100,7 +120,8 @@ const MetaConnectionSchema = new mongoose.Schema(
     // Long-lived user access token encrypted at rest
     encryptedUserAccessToken: {
       type: String,
-      required: true,
+      required: false,
+      default: '',
       select: false,
     },
     userAccessTokenExpiresAt: {
@@ -115,12 +136,29 @@ const MetaConnectionSchema = new mongoose.Schema(
       type: [String],
       default: ['leads_retrieval', 'pages_show_list', 'pages_read_engagement', 'pages_manage_metadata'],
     },
+    grantedPermissions: {
+      type: [String],
+      default: [],
+    },
     selectedPages: [MetaPageConfigSchema],
     status: {
       type: String,
       enum: ['CONNECTED', 'DISCONNECTED', 'EXPIRED', 'NEEDS_REAUTHORIZATION', 'ERROR'],
       default: 'CONNECTED',
       index: true,
+    },
+    webhookSubscriptionStatus: {
+      type: String,
+      enum: ['SUBSCRIBED', 'PARTIAL', 'NOT_SUBSCRIBED', 'FAILED'],
+      default: 'NOT_SUBSCRIBED',
+    },
+    disconnectedAt: {
+      type: Date,
+      default: null,
+    },
+    lastErrorMessage: {
+      type: String,
+      default: '',
     },
     healthStatus: {
       type: String,
@@ -160,6 +198,10 @@ const MetaConnectionSchema = new mongoose.Schema(
       type: String,
       default: 'v21.0',
     },
+    diagnostics: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
   },
   {
     timestamps: true,
@@ -167,5 +209,7 @@ const MetaConnectionSchema = new mongoose.Schema(
 );
 
 MetaConnectionSchema.index({ 'selectedPages.pageId': 1 });
+MetaConnectionSchema.index({ 'selectedPages.pageId': 1, status: 1 });
+MetaConnectionSchema.index({ ownerId: 1, status: 1 });
 
 module.exports = mongoose.model('MetaConnection', MetaConnectionSchema);

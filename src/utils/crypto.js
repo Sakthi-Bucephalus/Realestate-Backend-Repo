@@ -36,24 +36,32 @@ const decrypt = (encryptedString) => {
     return '';
   }
 
-  const parts = encryptedString.split(':');
-  if (parts.length !== 3) {
-    // If not matching format, return empty or plain if unencrypted legacy
+  try {
+    const parts = encryptedString.split(':');
+    if (parts.length !== 3) {
+      // If not matching format, return empty
+      return '';
+    }
+
+    const [ivHex, authTagHex, encryptedHex] = parts;
+    if (!ivHex || !authTagHex || !encryptedHex) {
+      return '';
+    }
+
+    const key = getMasterKey();
+    const iv = Buffer.from(ivHex, 'hex');
+    const authTag = Buffer.from(authTagHex, 'hex');
+
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(authTag);
+
+    let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
+    decrypted += decipher.final('utf8');
+
+    return decrypted;
+  } catch (err) {
     return '';
   }
-
-  const [ivHex, authTagHex, encryptedHex] = parts;
-  const key = getMasterKey();
-  const iv = Buffer.from(ivHex, 'hex');
-  const authTag = Buffer.from(authTagHex, 'hex');
-
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(authTag);
-
-  let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
-  decrypted += decipher.final('utf8');
-
-  return decrypted;
 };
 
 /**
@@ -93,13 +101,36 @@ const verifyMetaSignature = (rawPayload, signatureHeader, appSecret) => {
 };
 
 /**
- * Generate secure OAuth CSRF state token tied to organization & redirectUri
+ * Generate secure OAuth CSRF state token tied to organization, owner, user, redirectUri & frontendOrigin
  */
-const generateOAuthState = (organizationId, userId, redirectUri = '') => {
-  const encodedRedirect = Buffer.from(redirectUri || '', 'utf8').toString('base64url');
-  const payload = `${organizationId}:${userId}:${Date.now()}:${crypto.randomBytes(8).toString('hex')}:${encodedRedirect}`;
-  const hmac = crypto.createHmac('sha256', getMasterKey()).update(payload).digest('hex');
-  return Buffer.from(`${payload}:${hmac}`).toString('base64url');
+const generateOAuthState = (organizationId, userId, redirectUri = '', ownerId = null, frontendOrigin = '') => {
+  const payloadObj = {
+    v: 2,
+    organizationId: String(organizationId),
+    ownerId: String(ownerId || userId),
+    userId: String(userId),
+    redirectUri: redirectUri || '',
+    frontendOrigin: frontendOrigin || '',
+    ts: Date.now(),
+    nonce: crypto.randomBytes(12).toString('hex'),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const hmac = crypto.createHmac('sha256', getMasterKey()).update(payloadB64).digest('hex');
+  return `v2.${payloadB64}.${hmac}`;
+};
+
+const safeHexEqual = (a, b) => {
+  try {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    if (a.length === 0 || a.length !== b.length || a.length % 2 !== 0) return false;
+    if (!/^[0-9a-fA-F]+$/.test(a) || !/^[0-9a-fA-F]+$/.test(b)) return false;
+    const bufA = Buffer.from(a, 'hex');
+    const bufB = Buffer.from(b, 'hex');
+    if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch {
+    return false;
+  }
 };
 
 /**
@@ -107,6 +138,40 @@ const generateOAuthState = (organizationId, userId, redirectUri = '') => {
  */
 const verifyOAuthState = (stateString) => {
   try {
+    if (!stateString || typeof stateString !== 'string') {
+      return null;
+    }
+
+    if (stateString.startsWith('v2.')) {
+      const segments = stateString.split('.');
+      if (segments.length !== 3) return null;
+      const [, payloadB64, receivedHmac] = segments;
+      const expectedHmac = crypto.createHmac('sha256', getMasterKey()).update(payloadB64).digest('hex');
+      if (!safeHexEqual(receivedHmac, expectedHmac)) {
+        return null;
+      }
+
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+      if (!parsed || !parsed.organizationId || !parsed.userId || !parsed.ts) {
+        return null;
+      }
+
+      const age = Date.now() - Number(parsed.ts);
+      if (isNaN(age) || age < -60000 || age > 30 * 60 * 1000) {
+        return null;
+      }
+
+      return {
+        organizationId: String(parsed.organizationId),
+        ownerId: String(parsed.ownerId || parsed.userId),
+        userId: String(parsed.userId),
+        redirectUri: parsed.redirectUri || '',
+        frontendOrigin: parsed.frontendOrigin || '',
+        nonce: parsed.nonce || '',
+        issuedAt: parsed.ts,
+      };
+    }
+
     const decoded = Buffer.from(stateString, 'base64url').toString('utf8');
     const parts = decoded.split(':');
 
@@ -116,17 +181,17 @@ const verifyOAuthState = (stateString) => {
       const payload = `${orgId}:${userId}:${timestamp}:${salt}:${encodedRedirect}`;
       const expectedHmac = crypto.createHmac('sha256', getMasterKey()).update(payload).digest('hex');
 
-      if (receivedHmac !== expectedHmac) {
+      if (!safeHexEqual(receivedHmac, expectedHmac)) {
         return null;
       }
 
       const age = Date.now() - parseInt(timestamp, 10);
-      if (age > 30 * 60 * 1000) {
+      if (isNaN(age) || age < -60000 || age > 30 * 60 * 1000) {
         return null;
       }
 
       const redirectUri = encodedRedirect ? Buffer.from(encodedRedirect, 'base64url').toString('utf8') : '';
-      return { organizationId: orgId, userId, redirectUri };
+      return { organizationId: orgId, ownerId: userId, userId, redirectUri };
     }
 
     // Legacy 5 parts: orgId : userId : timestamp : salt : hmac
@@ -135,16 +200,16 @@ const verifyOAuthState = (stateString) => {
       const payload = `${orgId}:${userId}:${timestamp}:${salt}`;
       const expectedHmac = crypto.createHmac('sha256', getMasterKey()).update(payload).digest('hex');
 
-      if (receivedHmac !== expectedHmac) {
+      if (!safeHexEqual(receivedHmac, expectedHmac)) {
         return null;
       }
 
       const age = Date.now() - parseInt(timestamp, 10);
-      if (age > 30 * 60 * 1000) {
+      if (isNaN(age) || age < -60000 || age > 30 * 60 * 1000) {
         return null;
       }
 
-      return { organizationId: orgId, userId, redirectUri: '' };
+      return { organizationId: orgId, ownerId: userId, userId, redirectUri: '' };
     }
 
     return null;

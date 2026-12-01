@@ -3,7 +3,9 @@ const router = express.Router();
 const metaController = require('../controllers/metaController');
 const metaWebhookController = require('../controllers/metaWebhookController');
 const { requireAuth } = require('../middleware/auth');
-const { requirePermission } = require('../middleware/rbac');
+const { requirePermission, requireRole, requireModule } = require('../middleware/rbac');
+const { ROLES } = require('../constants/roles');
+const { MODULES } = require('../constants/modules');
 
 // 1. Public Meta Webhook Endpoints (Called directly by Meta Graph API servers)
 router.get('/webhook', metaWebhookController.verifyWebhook);
@@ -16,16 +18,23 @@ router.get('/callback', metaController.handleOAuthGetRedirect);
 
 // 2. Authenticated CRM Meta Integration Management Endpoints
 router.use(requireAuth);
+router.use(requireModule(MODULES.LEADS));
 
+// Read-only connection status (used by LeadsList header badge and ConnectMetaPage)
 router.get('/config', requirePermission('leads.view'), metaController.getConnectionConfig);
-router.get('/connect/url', requirePermission('leads.edit'), metaController.getConnectUrl);
-router.post('/connect/callback', requirePermission('leads.edit'), metaController.handleOAuthCallback);
 router.get('/connection', requirePermission('leads.view'), metaController.getConnection);
-router.get('/pages', requirePermission('leads.view'), metaController.refreshPagesAndForms);
-router.post('/select-resources', requirePermission('leads.edit'), metaController.updateSelectedResources);
-router.post('/subscribe-page', requirePermission('leads.edit'), metaController.subscribePage);
-router.post('/sync', requirePermission('leads.edit'), metaController.triggerSync);
-router.get('/health', requirePermission('leads.view'), metaController.testConnectionHealth);
-router.post('/disconnect', requirePermission('leads.edit'), metaController.disconnect);
+
+// Owner / Managing Director / Authorized Director Meta Management Endpoints
+const requireMetaManager = requireRole(ROLES.MANAGING_DIRECTOR, ROLES.OWNER, ROLES.DIRECTOR, ROLES.ADMIN);
+
+router.get('/connect/url', requireMetaManager, requirePermission('leads.edit'), metaController.getConnectUrl);
+router.post('/connect/callback', requireMetaManager, requirePermission('leads.edit'), metaController.handleOAuthCallback);
+router.get('/pages', requireMetaManager, requirePermission('leads.view'), metaController.refreshPagesAndForms);
+router.post('/select-resources', requireMetaManager, requirePermission('leads.edit'), metaController.updateSelectedResources);
+router.post('/subscribe-page', requireMetaManager, requirePermission('leads.edit'), metaController.subscribePage);
+router.post('/sync', requireMetaManager, requirePermission('leads.edit'), metaController.triggerSync);
+router.post('/sync-all', requireMetaManager, requirePermission('leads.edit'), metaController.triggerSyncAll);
+router.get('/health', requireMetaManager, requirePermission('leads.view'), metaController.testConnectionHealth);
+router.post('/disconnect', requireMetaManager, requirePermission('leads.edit'), metaController.disconnect);
 
 module.exports = router;

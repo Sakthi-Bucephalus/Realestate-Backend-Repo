@@ -1,12 +1,14 @@
 const User = require('../models/User');
 const Organization = require('../models/Organization');
 const RolePermission = require('../models/RolePermission');
+const PendingRegistration = require('../models/PendingRegistration');
 const { ROLES, isManagingDirectorRole } = require('../constants/roles');
 const { MODULE_LIST } = require('../constants/modules');
 const { DEFAULT_ROLE_PERMISSIONS } = require('../constants/permissions');
 const { ACCOUNT_STATUSES, AUDIT_ACTIONS } = require('../constants/statuses');
 const { signToken } = require('../utils/token');
 const { generateOtp, hashOtp, verifyOtp } = require('../utils/otp');
+const { encrypt, decrypt } = require('../utils/crypto');
 const { sendOtpEmail } = require('../services/emailService');
 const { logAudit } = require('../services/auditService');
 
@@ -35,14 +37,106 @@ const checkSetup = async (req, res, next) => {
 };
 
 /**
- * Public User Registration:
- * When a new user registers, the system automatically assigns the Owner role.
- * Form contains only: Name, Email, Password, Confirm Password.
- * The registered user's details are used dynamically throughout their profile and dashboard.
- * Profile name comes from registered user's actual data (not hardcoded as "Owner").
- * Each newly registered user has their own independent Owner account and Organization data.
+ * Helper to provision Organization, Owner User, and default permissions
+ * after successful OTP verification.
  */
-const register = async (req, res, next) => {
+const executeOwnerRegistration = async ({ name, email, rawPassword, req }) => {
+  const emailClean = email.toLowerCase().trim();
+  const trimmedName = name.trim();
+  const nameParts = trimmedName.split(/\s+/);
+  const firstName = nameParts[0] || trimmedName;
+  const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '';
+
+  // Create an independent tenant Organization for this new Owner
+  const orgName = `${trimmedName}'s Real Estate`;
+  const org = await Organization.create({
+    name: orgName,
+    legalName: orgName,
+    email: emailClean,
+    enabledModules: MODULE_LIST,
+    isActive: true,
+  });
+
+  // Create user with automatically assigned Owner role and actual registered name
+  const user = await User.create({
+    organizationId: org._id,
+    firstName,
+    lastName,
+    email: emailClean,
+    password: rawPassword,
+    role: ROLES.OWNER,
+    department: 'Management',
+    designation: 'Owner',
+    employeeId: `OWNER-${Date.now().toString().slice(-4)}`,
+    isEmailVerified: true,
+    isActive: true,
+    accountStatus: ACCOUNT_STATUSES.ACTIVE,
+    lastLoginAt: new Date(),
+  });
+
+  // Initialize default permissions for all roles for this independent organization
+  for (const [roleName, config] of Object.entries(DEFAULT_ROLE_PERMISSIONS)) {
+    await RolePermission.create({
+      organizationId: org._id,
+      role: roleName,
+      allowedModules: config.modules,
+      allowedPermissions: config.permissions,
+      updatedBy: user._id,
+    });
+  }
+
+  await logAudit({
+    organizationId: org._id,
+    action: AUDIT_ACTIONS.USER_CREATED,
+    performedBy: user._id,
+    performedByName: `${user.firstName} ${user.lastName}`.trim(),
+    entityType: 'User',
+    entityId: user._id,
+    details: { role: ROLES.OWNER, message: 'New Owner account registered via OTP verification' },
+    req,
+  });
+
+  const token = signToken({
+    userId: user._id,
+    organizationId: org._id,
+    role: user.role,
+    tokenVersion: user.tokenVersion,
+  });
+
+  return {
+    token,
+    user: {
+      id: user._id,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      fullName: `${user.firstName} ${user.lastName}`.trim(),
+      email: user.email,
+      phone: user.phone || '',
+      role: user.role,
+      department: user.department,
+      designation: user.designation,
+      employeeId: user.employeeId,
+      avatar: user.avatar || '',
+      accountStatus: user.accountStatus,
+      organizationId: org._id,
+      organizationName: org.name,
+      currency: org.currency || { code: 'INR', symbol: '₹' },
+      timezone: org.timezone || 'Asia/Kolkata',
+      enabledModules: MODULE_LIST,
+      allowedModules: MODULE_LIST,
+      allowedPermissions: DEFAULT_ROLE_PERMISSIONS[ROLES.OWNER]?.permissions || DEFAULT_ROLE_PERMISSIONS[ROLES.MANAGING_DIRECTOR].permissions,
+    },
+  };
+};
+
+/**
+ * Step 1 of User Registration:
+ * Validates details, checks if user already exists,
+ * saves pending registration with encrypted password and hashed OTP,
+ * and sends 6-digit OTP to user's email.
+ * Account is NOT registered until OTP is verified.
+ */
+const registerSendOtp = async (req, res, next) => {
   try {
     const { name, email, password, confirmPassword } = req.body;
 
@@ -85,96 +179,242 @@ const register = async (req, res, next) => {
       });
     }
 
-    // Parse registered name into firstName and lastName
-    const trimmedName = name.trim();
-    const nameParts = trimmedName.split(/\s+/);
-    const firstName = nameParts[0] || trimmedName;
-    const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '';
-
-    // Create an independent tenant Organization for this new Owner
-    const orgName = `${trimmedName}'s Real Estate`;
-    const org = await Organization.create({
-      name: orgName,
-      legalName: orgName,
-      email: emailClean,
-      enabledModules: MODULE_LIST,
-      isActive: true,
-    });
-
-    // Create user with automatically assigned Owner role and actual registered name
-    const user = await User.create({
-      organizationId: org._id,
-      firstName,
-      lastName,
-      email: emailClean,
-      password,
-      role: ROLES.OWNER,
-      department: 'Management',
-      designation: 'Owner',
-      employeeId: `OWNER-${Date.now().toString().slice(-4)}`,
-      isEmailVerified: true,
-      isActive: true,
-      accountStatus: ACCOUNT_STATUSES.ACTIVE,
-    });
-
-    // Initialize default permissions for all roles for this independent organization
-    for (const [roleName, config] of Object.entries(DEFAULT_ROLE_PERMISSIONS)) {
-      await RolePermission.create({
-        organizationId: org._id,
-        role: roleName,
-        allowedModules: config.modules,
-        allowedPermissions: config.permissions,
-        updatedBy: user._id,
-      });
+    // Cooldown check (60 seconds)
+    const existingPending = await PendingRegistration.findOne({ email: emailClean });
+    if (existingPending && existingPending.lastOtpResentAt) {
+      const elapsedMs = Date.now() - new Date(existingPending.lastOtpResentAt).getTime();
+      if (elapsedMs < 60 * 1000) {
+        const remainingSec = Math.ceil((60 * 1000 - elapsedMs) / 1000);
+        return res.status(429).json({
+          success: false,
+          message: `Please wait ${remainingSec} seconds before requesting a new code.`,
+          remainingSeconds: remainingSec,
+        });
+      }
     }
 
-    await logAudit({
-      organizationId: org._id,
-      action: AUDIT_ACTIONS.USER_CREATED,
-      performedBy: user._id,
-      performedByName: `${user.firstName} ${user.lastName}`.trim(),
-      entityType: 'User',
-      entityId: user._id,
-      details: { role: ROLES.OWNER, message: 'New Owner account registered' },
-      req,
-    });
+    // Generate secure 6-digit OTP
+    const otp = generateOtp();
+    const otpHash = await hashOtp(otp);
+    const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes expiry
+    const encryptedPassword = encrypt(password);
 
-    const token = signToken({
-      userId: user._id,
-      organizationId: org._id,
-      role: user.role,
-      tokenVersion: user.tokenVersion,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: 'Account successfully registered as Owner! You can now log in.',
-      token,
-      user: {
-        id: user._id,
-        firstName: user.firstName,
-        lastName: user.lastName,
-        fullName: `${user.firstName} ${user.lastName}`.trim(),
-        email: user.email,
-        phone: user.phone || '',
-        role: user.role,
-        department: user.department,
-        designation: user.designation,
-        employeeId: user.employeeId,
-        avatar: user.avatar || '',
-        accountStatus: user.accountStatus,
-        organizationId: org._id,
-        organizationName: org.name,
-        currency: org.currency || { code: 'INR', symbol: '₹' },
-        timezone: org.timezone || 'Asia/Kolkata',
-        enabledModules: MODULE_LIST,
-        allowedModules: MODULE_LIST,
-        allowedPermissions: DEFAULT_ROLE_PERMISSIONS[ROLES.OWNER]?.permissions || DEFAULT_ROLE_PERMISSIONS[ROLES.MANAGING_DIRECTOR].permissions,
+    // Save pending registration record
+    await PendingRegistration.findOneAndUpdate(
+      { email: emailClean },
+      {
+        name: name.trim(),
+        email: emailClean,
+        encryptedPassword,
+        otpHash,
+        otpExpiresAt,
+        otpAttempts: 0,
+        lastOtpResentAt: new Date(),
       },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    const nameParts = name.trim().split(/\s+/);
+    const firstName = nameParts[0] || name.trim();
+
+    // Send email with OTP code
+    await sendOtpEmail({
+      to: emailClean,
+      otp,
+      userName: firstName,
+      purpose: 'account registration',
+      expiresInMinutes: 10,
+    });
+
+    return res.status(200).json({
+      success: true,
+      requireOtp: true,
+      message: `A 6-digit verification code has been dispatched to ${emailClean}. Please verify to complete registration.`,
+      email: emailClean,
+      expiresInMinutes: 10,
     });
   } catch (err) {
     next(err);
   }
+};
+
+/**
+ * Step 2 of User Registration:
+ * Verifies the 6-digit OTP against PendingRegistration.
+ * ONLY after verification succeeds:
+ * creates the Organization, User, permissions, and session token.
+ */
+const registerVerifyOtp = async (req, res, next) => {
+  try {
+    const { email, otp } = req.body;
+
+    if (!email || !otp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email and verification code are required.',
+      });
+    }
+
+    const emailClean = email.toLowerCase().trim();
+    const otpClean = otp.toString().trim();
+
+    // Check if user already exists
+    const existingUser = await User.findOne({ email: emailClean });
+    if (existingUser) {
+      return res.status(400).json({
+        success: false,
+        message: 'An account with this email address already exists. Please sign in.',
+      });
+    }
+
+    const pending = await PendingRegistration.findOne({ email: emailClean });
+    if (!pending || !pending.otpHash || !pending.otpExpiresAt) {
+      return res.status(400).json({
+        success: false,
+        message: 'No pending registration request found for this email, or the code has expired. Please register again.',
+      });
+    }
+
+    if (new Date() > pending.otpExpiresAt) {
+      return res.status(400).json({
+        success: false,
+        message: 'Verification code has expired. Please request a new code.',
+      });
+    }
+
+    if (pending.otpAttempts >= 5) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many incorrect attempts. Please request a new verification code.',
+      });
+    }
+
+    const isValid = await verifyOtp(otpClean, pending.otpHash);
+    if (!isValid) {
+      pending.otpAttempts += 1;
+      await pending.save();
+      return res.status(400).json({
+        success: false,
+        message: 'Incorrect verification code. Please check and try again.',
+        remainingAttempts: Math.max(0, 5 - pending.otpAttempts),
+      });
+    }
+
+    // OTP Verified! Decrypt password & execute actual account registration
+    const rawPassword = decrypt(pending.encryptedPassword);
+    if (!rawPassword) {
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to process registration credentials. Please try registering again.',
+      });
+    }
+
+    const { token, user } = await executeOwnerRegistration({
+      name: pending.name,
+      email: emailClean,
+      rawPassword,
+      req,
+    });
+
+    // Remove pending registration record
+    await PendingRegistration.deleteOne({ _id: pending._id });
+
+    return res.status(201).json({
+      success: true,
+      message: 'Account successfully registered and verified! Welcome to your dashboard.',
+      token,
+      user,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Resend OTP for pending registration with 60-second cooldown protection.
+ */
+const registerResendOtp = async (req, res, next) => {
+  try {
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email address is required.',
+      });
+    }
+
+    const emailClean = email.toLowerCase().trim();
+
+    const existingUser = await User.findOne({ email: emailClean });
+    if (existingUser) {
+      return res.status(400).json({
+        success: false,
+        message: 'An account with this email address already exists. Please sign in.',
+      });
+    }
+
+    const pending = await PendingRegistration.findOne({ email: emailClean });
+    if (!pending) {
+      return res.status(404).json({
+        success: false,
+        message: 'No pending registration found for this email. Please submit your details first.',
+      });
+    }
+
+    if (pending.lastOtpResentAt) {
+      const elapsedMs = Date.now() - new Date(pending.lastOtpResentAt).getTime();
+      if (elapsedMs < 60 * 1000) {
+        const remainingSec = Math.ceil((60 * 1000 - elapsedMs) / 1000);
+        return res.status(429).json({
+          success: false,
+          message: `Please wait ${remainingSec} seconds before requesting a new code.`,
+          remainingSeconds: remainingSec,
+        });
+      }
+    }
+
+    const otp = generateOtp();
+    const otpHash = await hashOtp(otp);
+    const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    pending.otpHash = otpHash;
+    pending.otpExpiresAt = otpExpiresAt;
+    pending.otpAttempts = 0;
+    pending.lastOtpResentAt = new Date();
+    await pending.save();
+
+    const nameParts = pending.name.trim().split(/\s+/);
+    const firstName = nameParts[0] || pending.name.trim();
+
+    await sendOtpEmail({
+      to: emailClean,
+      otp,
+      userName: firstName,
+      purpose: 'account registration',
+      expiresInMinutes: 10,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `A fresh 6-digit verification code has been dispatched to ${emailClean}.`,
+      expiresInMinutes: 10,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Public User Registration endpoint:
+ * If an OTP is provided in the body, it verifies and registers the account.
+ * If no OTP is provided, it validates details and dispatches a verification code.
+ */
+const register = async (req, res, next) => {
+  if (req.body && req.body.otp) {
+    return registerVerifyOtp(req, res, next);
+  }
+  return registerSendOtp(req, res, next);
 };
 
 /**
@@ -1090,6 +1330,9 @@ const seedDemoData = async (req, res, next) => {
 
 module.exports = {
   register,
+  registerSendOtp,
+  registerVerifyOtp,
+  registerResendOtp,
   checkSetup,
   registerInitialMD,
   verifyInitialMDOtp,
