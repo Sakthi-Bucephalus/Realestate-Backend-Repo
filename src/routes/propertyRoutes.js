@@ -12,6 +12,7 @@ router.get('/', requirePermission('properties.view'), propertyController.getProp
 router.get('/:id', requirePermission('properties.view'), propertyController.getPropertyById);
 router.post('/', requirePermission('properties.create'), propertyController.createProperty);
 router.put('/:id', requirePermission('properties.edit'), propertyController.updateProperty);
+router.patch('/:id/gps', requirePermission('properties.edit'), propertyController.configurePropertyGps);
 router.delete('/:id', requirePermission('properties.delete'), propertyController.deleteProperty);
 
 module.exports = router;

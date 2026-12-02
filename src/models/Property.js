@@ -1,6 +1,35 @@
 const mongoose = require('mongoose');
 const { PROPERTY_TYPES, PROPERTY_AVAILABILITY, AREA_UNITS } = require('../constants/statuses');
 
+const PropertyGpsHistorySchema = new mongoose.Schema(
+  {
+    previousCoordinates: {
+      latitude: { type: Number, default: null },
+      longitude: { type: Number, default: null },
+    },
+    newCoordinates: {
+      latitude: { type: Number, required: true },
+      longitude: { type: Number, required: true },
+    },
+    geofenceRadiusMeters: {
+      type: Number,
+      default: 100,
+    },
+    reason: { type: String, default: '' },
+    changedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+    },
+    changedByName: { type: String, default: '' },
+    timestamp: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  { _id: true }
+);
+
 const PropertyStatusHistorySchema = new mongoose.Schema(
   {
     previousStatus: String,
@@ -61,6 +90,7 @@ const PropertySchema = new mongoose.Schema(
       default: '',
     },
     location: {
+      address: { type: String, default: '' },
       locality: { type: String, default: '' },
       city: { type: String, default: '' },
       state: { type: String, default: '' },
@@ -68,6 +98,22 @@ const PropertySchema = new mongoose.Schema(
       coordinates: {
         latitude: { type: Number, default: null },
         longitude: { type: Number, default: null },
+      },
+      geofenceRadiusMeters: {
+        type: Number,
+        default: 100,
+        min: 10,
+        max: 5000,
+      },
+      gpsConfiguredAt: { type: Date, default: null },
+      gpsConfiguredBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        default: null,
+      },
+      gpsHistory: {
+        type: [PropertyGpsHistorySchema],
+        default: [],
       },
     },
     area: {

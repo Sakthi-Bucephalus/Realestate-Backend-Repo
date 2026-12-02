@@ -4,7 +4,10 @@ const Lead = require('../models/Lead');
 const SiteVisit = require('../models/SiteVisit');
 const User = require('../models/User');
 const Organization = require('../models/Organization');
+const SiteVisitAuditLog = require('../models/SiteVisitAuditLog');
 const { sendEmail } = require('./emailService');
+const { notifyVisitMissed } = require('./siteVisitNotificationService');
+const { SITE_VISIT_STATUSES, AUDIT_ACTIONS } = require('../constants/statuses');
 
 // Exponential backoff delays in minutes: [1, 5, 15, 60]
 const BACKOFF_MINUTES = [1, 5, 15, 60];
@@ -202,12 +205,70 @@ const checkUpcomingSiteVisits = async () => {
   }
 };
 
+// Check for scheduled site visits past grace window without check-in and trigger missed alerts
+const checkMissedSiteVisits = async (graceMinutes = 60) => {
+  try {
+    const cutoff = new Date(Date.now() - graceMinutes * 60 * 1000);
+
+    const overdueVisits = await SiteVisit.find({
+      status: {
+        $in: [
+          SITE_VISIT_STATUSES.SCHEDULED,
+          SITE_VISIT_STATUSES.RESCHEDULED,
+          SITE_VISIT_STATUSES.ON_THE_WAY,
+        ],
+      },
+      scheduledTime: { $lt: cutoff },
+      'checkIn.serverTimestamp': null,
+      missedAlertSent: false,
+    })
+      .populate('propertyId', 'title unitNumber')
+      .limit(50);
+
+    for (const visit of overdueVisits) {
+      const prevStatus = visit.status;
+      visit.status = SITE_VISIT_STATUSES.MISSED;
+      visit.missedAlertSent = true;
+      visit.activityHistory.push({
+        eventType: AUDIT_ACTIONS.SITE_VISIT_MISSED,
+        oldValue: { status: prevStatus },
+        newValue: { status: SITE_VISIT_STATUSES.MISSED },
+        reason: `No GPS check-in recorded within ${graceMinutes} minutes of scheduled time.`,
+        actorId: null,
+        actorName: 'Automated Monitor',
+        serverTimestamp: new Date(),
+      });
+      await visit.save();
+
+      await SiteVisitAuditLog.create({
+        siteVisitId: visit._id,
+        organizationId: visit.organizationId,
+        actorId: null,
+        actorName: 'Automated Monitor',
+        eventType: AUDIT_ACTIONS.SITE_VISIT_MISSED,
+        oldValue: { status: prevStatus },
+        newValue: { status: SITE_VISIT_STATUSES.MISSED },
+        reason: `Automatically marked Missed after ${graceMinutes} minutes grace period.`,
+        serverTimestamp: new Date(),
+      });
+
+      await notifyVisitMissed(visit, visit.propertyId);
+    }
+
+    return overdueVisits.length;
+  } catch (err) {
+    console.error('[JobService] checkMissedSiteVisits error:', err.message);
+    return 0;
+  }
+};
+
 // Main periodic worker function
 const runPeriodicJobs = async () => {
   try {
     await processPendingNotificationJobs();
     await checkDueFollowUps();
     await checkUpcomingSiteVisits();
+    await checkMissedSiteVisits();
   } catch (err) {
     console.error('[JobService] Periodic job execution error:', err.message);
   }
@@ -218,5 +279,6 @@ module.exports = {
   processPendingNotificationJobs,
   checkDueFollowUps,
   checkUpcomingSiteVisits,
+  checkMissedSiteVisits,
   runPeriodicJobs,
 };

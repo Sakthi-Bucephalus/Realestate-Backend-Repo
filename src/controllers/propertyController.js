@@ -3,6 +3,8 @@ const Booking = require('../models/Booking');
 const SiteVisit = require('../models/SiteVisit');
 const { PROPERTY_AVAILABILITY, AUDIT_ACTIONS } = require('../constants/statuses');
 const { logAudit } = require('../services/auditService');
+const { validateCoordinates, DEFAULT_GEOFENCE_RADIUS_METERS } = require('../utils/geo');
+const { isPropertyGpsConfigRole } = require('../utils/dataScope');
 
 // Helper to generate unique property code
 // Helper to generate collision-proof property code
@@ -295,7 +297,51 @@ const updateProperty = async (req, res, next) => {
     if (listingType) property.listingType = listingType;
     if (unitNumber) property.unitNumber = unitNumber.trim();
     if (projectName !== undefined) property.projectName = projectName.trim();
-    if (location) property.location = { ...property.location, ...location };
+    if (location) {
+      const prevCoords = {
+        latitude: property.location?.coordinates?.latitude ?? null,
+        longitude: property.location?.coordinates?.longitude ?? null,
+      };
+      const incomingCoords = location.coordinates;
+      const mergedLocation = {
+        ...(property.location?.toObject ? property.location.toObject() : property.location),
+        ...location,
+        coordinates: incomingCoords
+          ? {
+              latitude: incomingCoords.latitude !== undefined ? incomingCoords.latitude : prevCoords.latitude,
+              longitude: incomingCoords.longitude !== undefined ? incomingCoords.longitude : prevCoords.longitude,
+            }
+          : prevCoords,
+      };
+      if (
+        incomingCoords &&
+        incomingCoords.latitude != null &&
+        incomingCoords.longitude != null &&
+        (incomingCoords.latitude !== prevCoords.latitude || incomingCoords.longitude !== prevCoords.longitude)
+      ) {
+        const coordCheck = validateCoordinates(incomingCoords.latitude, incomingCoords.longitude);
+        if (!coordCheck.valid) {
+          return res.status(400).json({ success: false, message: coordCheck.message });
+        }
+        mergedLocation.coordinates = { latitude: coordCheck.latitude, longitude: coordCheck.longitude };
+        mergedLocation.gpsConfiguredAt = new Date();
+        mergedLocation.gpsConfiguredBy = req.user._id;
+        mergedLocation.gpsHistory = [
+          ...(property.location?.gpsHistory || []),
+          {
+            previousCoordinates: prevCoords,
+            newCoordinates: { latitude: coordCheck.latitude, longitude: coordCheck.longitude },
+            geofenceRadiusMeters:
+              mergedLocation.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS,
+            reason: 'Updated via property edit',
+            changedBy: req.user._id,
+            changedByName: `${req.user.firstName} ${req.user.lastName}`.trim(),
+            timestamp: new Date(),
+          },
+        ];
+      }
+      property.location = mergedLocation;
+    }
     if (area) property.area = { ...property.area, ...area };
     if (facing) property.facing = facing;
     if (pricing) property.pricing = { ...property.pricing, ...pricing };
@@ -358,10 +404,125 @@ const deleteProperty = async (req, res, next) => {
   }
 };
 
+// 6. Configure or update Property GPS location & geofence radius with audit history
+const configurePropertyGps = async (req, res, next) => {
+  try {
+    if (!isPropertyGpsConfigRole(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: You are not authorized to configure property GPS coordinates.',
+      });
+    }
+
+    const property = await Property.findOne({
+      _id: req.params.id,
+      organizationId: req.organizationId,
+    });
+
+    if (!property) {
+      return res.status(404).json({ success: false, message: 'Property not found' });
+    }
+
+    const {
+      latitude,
+      longitude,
+      geofenceRadiusMeters,
+      address,
+      locality,
+      city,
+      state,
+      landmark,
+      reason = 'Property GPS coordinates configured',
+    } = req.body;
+
+    const coordCheck = validateCoordinates(latitude, longitude);
+    if (!coordCheck.valid) {
+      return res.status(400).json({ success: false, message: coordCheck.message });
+    }
+
+    let radius = property.location?.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS;
+    if (geofenceRadiusMeters !== undefined && geofenceRadiusMeters !== null) {
+      const parsedRadius = Number(geofenceRadiusMeters);
+      if (!Number.isFinite(parsedRadius) || parsedRadius < 10 || parsedRadius > 5000) {
+        return res.status(400).json({
+          success: false,
+          message: 'Geofence radius must be between 10 and 5000 meters.',
+        });
+      }
+      radius = Math.round(parsedRadius);
+    }
+
+    const prevCoords = {
+      latitude: property.location?.coordinates?.latitude ?? null,
+      longitude: property.location?.coordinates?.longitude ?? null,
+    };
+
+    const now = new Date();
+    const actorName = `${req.user.firstName} ${req.user.lastName}`.trim();
+
+    if (!property.location) property.location = {};
+    property.location.coordinates = {
+      latitude: coordCheck.latitude,
+      longitude: coordCheck.longitude,
+    };
+    property.location.geofenceRadiusMeters = radius;
+    property.location.gpsConfiguredAt = now;
+    property.location.gpsConfiguredBy = req.user._id;
+
+    // Only update optional location text fields if explicitly provided as non-empty
+    if (address !== undefined && address !== '') property.location.address = String(address).trim();
+    if (locality !== undefined && locality !== '') property.location.locality = String(locality).trim();
+    if (city !== undefined && city !== '') property.location.city = String(city).trim();
+    if (state !== undefined && state !== '') property.location.state = String(state).trim();
+    if (landmark !== undefined && landmark !== '') property.location.landmark = String(landmark).trim();
+
+    property.location.gpsHistory.push({
+      previousCoordinates: prevCoords,
+      newCoordinates: {
+        latitude: coordCheck.latitude,
+        longitude: coordCheck.longitude,
+      },
+      geofenceRadiusMeters: radius,
+      reason: String(reason || 'Property GPS coordinates configured').trim(),
+      changedBy: req.user._id,
+      changedByName: actorName,
+      timestamp: now,
+    });
+
+    await property.save();
+
+    await logAudit({
+      organizationId: req.organizationId,
+      action: AUDIT_ACTIONS.PROPERTY_GPS_UPDATED,
+      performedBy: req.user._id,
+      performedByName: actorName,
+      entityType: 'Property',
+      entityId: property._id,
+      details: {
+        propertyCode: property.propertyCode,
+        previousCoordinates: prevCoords,
+        newCoordinates: property.location.coordinates,
+        geofenceRadiusMeters: radius,
+        reason,
+      },
+      req,
+    });
+
+    return res.json({
+      success: true,
+      message: 'Property GPS location updated successfully',
+      data: property,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   getProperties,
   getPropertyById,
   createProperty,
   updateProperty,
   deleteProperty,
+  configurePropertyGps,
 };
