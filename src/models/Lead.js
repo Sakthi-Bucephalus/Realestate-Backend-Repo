@@ -269,6 +269,40 @@ const LeadSchema = new mongoose.Schema(
       trim: true,
       default: 'fb', // fb | ig
     },
+    // Instagram Automation & Unified Inbox Linking Fields
+    instagramAccountId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'InstagramAccount',
+      default: null,
+      index: true,
+    },
+    instagramConversationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'InstagramConversation',
+      default: null,
+      index: true,
+    },
+    instagramAutomationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'InstagramAutomation',
+      default: null,
+    },
+    instagramMediaId: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    instagramUserId: {
+      type: String,
+      trim: true,
+      default: '',
+      index: true,
+    },
+    instagramUsername: {
+      type: String,
+      trim: true,
+      default: '',
+    },
     formAnswers: {
       type: [FormAnswerSchema],
       default: [],
@@ -301,7 +335,7 @@ const LeadSchema = new mongoose.Schema(
     },
     syncSource: {
       type: String,
-      enum: ['WEBHOOK', 'MANUAL_IMPORT', 'MANUAL_ENTRY', 'WEBSITE', 'OTHER'],
+      enum: ['WEBHOOK', 'MANUAL_IMPORT', 'MANUAL_ENTRY', 'WEBSITE', 'INSTAGRAM_AUTOMATION', 'OTHER'],
       default: 'MANUAL_ENTRY',
     },
     syncStatus: {

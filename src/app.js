@@ -1,3 +1,4 @@
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -20,6 +21,9 @@ const settingsRoutes = require('./routes/settingsRoutes');
 const reportRoutes = require('./routes/reportRoutes');
 const metaRoutes = require('./routes/metaRoutes');
 const metaController = require('./controllers/metaController');
+const instagramRoutes = require('./routes/instagramRoutes');
+const instagramAccountController = require('./controllers/instagram/instagramAccountController');
+const instagramWebhookController = require('./controllers/instagram/instagramWebhookController');
 
 const app = express();
 
@@ -106,6 +110,9 @@ app.get('/api/health', (req, res) => {
 
 // Mount Feature API Routes
 app.get('/connect-meta/callback', metaController.handleOAuthGetRedirect);
+app.get('/instagram/connect/callback', instagramAccountController.handleOAuthGetRedirect);
+app.post('/instagram/connect/callback', instagramWebhookController.handleWebhookEvent);
+app.use('/uploads/instagram', express.static(path.resolve(__dirname, '../uploads/instagram')));
 app.use('/api/auth', authRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/leads', leadRoutes);
@@ -119,6 +126,7 @@ app.use('/api/notifications', notificationRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/meta', metaRoutes);
+app.use('/api/instagram', instagramRoutes);
 app.use('/api/superadmin', require('./routes/superadmin'));
 
 // 404 Handler for undefined API routes

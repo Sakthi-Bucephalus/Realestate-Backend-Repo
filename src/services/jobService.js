@@ -269,6 +269,12 @@ const runPeriodicJobs = async () => {
     await checkDueFollowUps();
     await checkUpcomingSiteVisits();
     await checkMissedSiteVisits();
+    try {
+      const { processDueScheduledPublishingJobs } = require('./instagram/instagramPublishingService');
+      await processDueScheduledPublishingJobs();
+    } catch (igErr) {
+      console.error('[JobService] Instagram scheduled publishing error:', igErr.message);
+    }
   } catch (err) {
     console.error('[JobService] Periodic job execution error:', err.message);
   }
