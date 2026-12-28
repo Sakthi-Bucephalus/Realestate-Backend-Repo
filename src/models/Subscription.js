@@ -28,7 +28,7 @@ const SubscriptionSchema = new mongoose.Schema(
     },
     planName: {
       type: String,
-      default: '60_DAY_TRIAL',
+      default: '30_DAY_FREE_TRIAL',
     },
     status: {
       type: String,
@@ -36,13 +36,17 @@ const SubscriptionSchema = new mongoose.Schema(
       default: 'trial',
       index: true,
     },
+    hasUsedFreeTrial: {
+      type: Boolean,
+      default: true,
+    },
     trialStartDate: {
       type: Date,
       default: Date.now,
     },
     trialEndDate: {
       type: Date,
-      default: () => new Date(Date.now() + 60 * 24 * 60 * 60 * 1000), // Default 60 days
+      default: () => new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // Default 30 days
       index: true,
     },
     subscriptionStartDate: {
@@ -52,10 +56,15 @@ const SubscriptionSchema = new mongoose.Schema(
     subscriptionEndDate: {
       type: Date,
       default: null,
+      index: true,
+    },
+    durationDays: {
+      type: Number,
+      default: 0,
     },
     billingCycle: {
       type: String,
-      enum: ['monthly', 'yearly', 'custom'],
+      enum: ['daily', 'monthly', 'yearly', 'custom'],
       default: 'monthly',
     },
     price: {
@@ -66,6 +75,20 @@ const SubscriptionSchema = new mongoose.Schema(
     currency: {
       type: String,
       default: 'INR',
+    },
+    scheduledRenewal: {
+      isScheduled: { type: Boolean, default: false },
+      planName: { type: String, default: '' },
+      startDate: { type: Date, default: null },
+      endDate: { type: Date, default: null },
+      durationDays: { type: Number, default: 0 },
+      durationMonths: { type: Number, default: 0 },
+      price: { type: Number, default: 0 },
+      paymentId: { type: mongoose.Schema.Types.ObjectId, ref: 'SubscriptionPayment', default: null },
+    },
+    lastReminderSentForExpiry: {
+      expiryTimestamp: { type: Number, default: 0 },
+      daysSent: { type: [Number], default: [] },
     },
     statusHistory: [StatusHistorySchema],
     notes: {
@@ -81,7 +104,10 @@ const SubscriptionSchema = new mongoose.Schema(
 );
 
 SubscriptionSchema.virtual('remainingDays').get(function () {
-  const targetDate = this.status === 'trial' ? this.trialEndDate : this.subscriptionEndDate || this.trialEndDate;
+  const targetDate =
+    this.status === 'trial'
+      ? this.trialEndDate
+      : this.subscriptionEndDate || this.trialEndDate;
   if (!targetDate) return 0;
   const diffTime = new Date(targetDate).getTime() - Date.now();
   const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
@@ -89,7 +115,11 @@ SubscriptionSchema.virtual('remainingDays').get(function () {
 });
 
 SubscriptionSchema.virtual('isExpired').get(function () {
-  const targetDate = this.status === 'trial' ? this.trialEndDate : this.subscriptionEndDate || this.trialEndDate;
+  if (['expired', 'suspended', 'cancelled'].includes(this.status)) return true;
+  const targetDate =
+    this.status === 'trial'
+      ? this.trialEndDate
+      : this.subscriptionEndDate || this.trialEndDate;
   if (!targetDate) return false;
   return new Date(targetDate).getTime() < Date.now();
 });

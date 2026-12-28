@@ -1,5 +1,6 @@
 const { verifyToken } = require('../utils/token');
 const User = require('../models/User');
+const Organization = require('../models/Organization');
 
 const requireAuth = async (req, res, next) => {
   try {
@@ -39,6 +40,15 @@ const requireAuth = async (req, res, next) => {
       });
     }
 
+    if (user.individualBlock?.isBlocked) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your employee account has been restricted by Platform Administration.',
+        accountStatus: 'blocked',
+        reason: user.individualBlock.reason || user.statusChangeReason || 'Account blocked by Super Admin',
+      });
+    }
+
     if (!user.isActive || user.accountStatus === 'suspended' || user.accountStatus === 'deactivated') {
       const isSuspended = user.accountStatus === 'suspended';
       return res.status(403).json({
@@ -48,6 +58,16 @@ const requireAuth = async (req, res, next) => {
           : 'Your account has been deactivated. Please contact your organization administrator.',
         accountStatus: user.accountStatus,
         reason: user.statusChangeReason || (isSuspended ? 'Account suspended' : 'Account deactivated'),
+      });
+    }
+
+    const org = await Organization.findById(user.organizationId).select('isActive').lean();
+    if (org && org.isActive === false) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your organization access has been restricted by Platform Administration.',
+        accountStatus: 'suspended',
+        reason: 'Organization blocked by Super Admin',
       });
     }
 

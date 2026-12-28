@@ -2,10 +2,12 @@ const express = require('express');
 const router = express.Router();
 const bookingController = require('../controllers/bookingController');
 const { requireAuth } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../middleware/subscriptionAccess');
 const { requireModule, requirePermission } = require('../middleware/rbac');
 const { MODULES } = require('../constants/modules');
 
 router.use(requireAuth);
+router.use(requireActiveSubscription);
 router.use(requireModule(MODULES.BOOKINGS));
 
 router.get('/', requirePermission('bookings.view'), bookingController.getBookings);

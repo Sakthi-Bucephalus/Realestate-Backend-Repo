@@ -63,31 +63,78 @@ const SubscriptionPaymentSchema = new mongoose.Schema(
     },
     subscriptionPlan: {
       type: String,
-      default: 'STARTER',
+      default: 'LevoraLead Pro',
+    },
+    durationDays: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
     durationMonths: {
       type: Number,
       default: 1,
-      min: 1,
+      min: 0,
     },
     status: {
       type: String,
-      enum: ['pending', 'confirmed', 'failed', 'refunded'],
+      enum: ['pending', 'confirmed', 'rejected', 'failed', 'refunded'],
       default: 'confirmed',
       index: true,
+    },
+    source: {
+      type: String,
+      enum: ['customer_qr', 'superadmin_manual'],
+      default: 'superadmin_manual',
+      index: true,
+    },
+    submittedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
     },
     recordedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'SuperAdmin',
-      required: true,
+      required: false,
+      default: null,
     },
     confirmedAt: {
       type: Date,
-      default: Date.now,
+      default: null,
     },
     confirmedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'SuperAdmin',
+      default: null,
+    },
+    approvedAt: {
+      type: Date,
+      default: null,
+    },
+    approvedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'SuperAdmin',
+      default: null,
+    },
+    rejectedAt: {
+      type: Date,
+      default: null,
+    },
+    rejectedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'SuperAdmin',
+      default: null,
+    },
+    rejectionReason: {
+      type: String,
+      default: '',
+    },
+    appliedStartDate: {
+      type: Date,
+      default: null,
+    },
+    appliedEndDate: {
+      type: Date,
       default: null,
     },
     notes: {
@@ -95,6 +142,10 @@ const SubscriptionPaymentSchema = new mongoose.Schema(
       default: '',
     },
     receiptUrl: {
+      type: String,
+      default: '',
+    },
+    paymentProofUrl: {
       type: String,
       default: '',
     },
@@ -110,5 +161,7 @@ const SubscriptionPaymentSchema = new mongoose.Schema(
 
 SubscriptionPaymentSchema.index({ organizationId: 1, paymentDate: -1 });
 SubscriptionPaymentSchema.index({ status: 1, paymentDate: -1 });
+SubscriptionPaymentSchema.index({ status: 1, approvedAt: -1 });
+SubscriptionPaymentSchema.index({ transactionReference: 1 });
 
 module.exports = mongoose.model('SubscriptionPayment', SubscriptionPaymentSchema);

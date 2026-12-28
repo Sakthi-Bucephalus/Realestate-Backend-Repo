@@ -3,10 +3,12 @@ const router = express.Router();
 const siteVisitController = require('../controllers/siteVisitController');
 const gpsMonitoringController = require('../controllers/gpsMonitoringController');
 const { requireAuth } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../middleware/subscriptionAccess');
 const { requireModule, requirePermission } = require('../middleware/rbac');
 const { MODULES } = require('../constants/modules');
 
 router.use(requireAuth);
+router.use(requireActiveSubscription);
 router.use(requireModule(MODULES.SITE_VISITS));
 
 // GPS Overview, History, Analytics, Map & Live Monitoring (mounted BEFORE /:id)

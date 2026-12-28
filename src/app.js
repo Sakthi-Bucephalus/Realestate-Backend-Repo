@@ -24,6 +24,7 @@ const metaController = require('./controllers/metaController');
 const instagramRoutes = require('./routes/instagramRoutes');
 const instagramAccountController = require('./controllers/instagram/instagramAccountController');
 const instagramWebhookController = require('./controllers/instagram/instagramWebhookController');
+const subscriptionRoutes = require('./routes/subscriptionRoutes');
 
 const app = express();
 
@@ -37,23 +38,23 @@ app.use(helmet({
 
 //// Local URL
 
-// app.use(cors({
-//   origin: true,
-//   credentials: true,
-//   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-//   allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
-// }));
+app.use(cors({
+  origin: true,
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+}));
 
 
-// app.use(cors({
-//   origin: [
-//     'http://localhost:5173',
-//     'http://localhost:3000',
-//   ],
-//   credentials: true,
-//   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-//   allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
-// }));
+app.use(cors({
+  origin: [
+    'http://localhost:5173',
+    'http://localhost:3000',
+  ],
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+}));
 ///Local URL
 
 ///Live URL
@@ -113,7 +114,9 @@ app.get('/connect-meta/callback', metaController.handleOAuthGetRedirect);
 app.get('/instagram/connect/callback', instagramAccountController.handleOAuthGetRedirect);
 app.post('/instagram/connect/callback', instagramWebhookController.handleWebhookEvent);
 app.use('/uploads/instagram', express.static(path.resolve(__dirname, '../uploads/instagram')));
+app.use('/uploads/subscription', express.static(path.resolve(__dirname, '../uploads/subscription')));
 app.use('/api/auth', authRoutes);
+app.use('/api/subscription', subscriptionRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/leads', leadRoutes);
 app.use('/api/customers', customerRoutes);

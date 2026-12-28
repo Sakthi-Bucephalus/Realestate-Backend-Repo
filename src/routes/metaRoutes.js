@@ -3,6 +3,7 @@ const router = express.Router();
 const metaController = require('../controllers/metaController');
 const metaWebhookController = require('../controllers/metaWebhookController');
 const { requireAuth } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../middleware/subscriptionAccess');
 const { requirePermission, requireRole, requireModule } = require('../middleware/rbac');
 const { ROLES } = require('../constants/roles');
 const { MODULES } = require('../constants/modules');
@@ -18,6 +19,7 @@ router.get('/callback', metaController.handleOAuthGetRedirect);
 
 // 2. Authenticated CRM Meta Integration Management Endpoints
 router.use(requireAuth);
+router.use(requireActiveSubscription);
 router.use(requireModule(MODULES.LEADS));
 
 // Read-only connection status (used by LeadsList header badge and ConnectMetaPage)

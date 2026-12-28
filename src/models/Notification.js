@@ -40,9 +40,18 @@ const NotificationSchema = new mongoose.Schema(
         'payment_recorded',
         'payment_received',
         'account_status',
+        'subscription_expiry_reminder',
+        'subscription_activated',
+        'subscription_payment_rejected',
         'system_alert',
       ],
       default: 'system_alert',
+    },
+    idempotencyKey: {
+      type: String,
+      unique: true,
+      sparse: true,
+      trim: true,
     },
     linkUrl: {
       type: String,

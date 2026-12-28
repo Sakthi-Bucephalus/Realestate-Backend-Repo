@@ -275,6 +275,12 @@ const runPeriodicJobs = async () => {
     } catch (igErr) {
       console.error('[JobService] Instagram scheduled publishing error:', igErr.message);
     }
+    try {
+      const { checkSubscriptionRemindersAndExpiries } = require('./subscriptionService');
+      await checkSubscriptionRemindersAndExpiries();
+    } catch (subErr) {
+      console.error('[JobService] Subscription reminder/expiry monitor error:', subErr.message);
+    }
   } catch (err) {
     console.error('[JobService] Periodic job execution error:', err.message);
   }

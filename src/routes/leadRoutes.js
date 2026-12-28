@@ -2,10 +2,12 @@ const express = require('express');
 const router = express.Router();
 const leadController = require('../controllers/leadController');
 const { requireAuth } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../middleware/subscriptionAccess');
 const { requireModule, requirePermission } = require('../middleware/rbac');
 const { MODULES } = require('../constants/modules');
 
 router.use(requireAuth);
+router.use(requireActiveSubscription);
 router.use(requireModule(MODULES.LEADS));
 
 // 1. Static and summary routes (placed before parameter routes)

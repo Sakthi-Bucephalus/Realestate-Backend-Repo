@@ -143,6 +143,12 @@ const UserSchema = new mongoose.Schema(
       default: ACCOUNT_STATUSES.ACTIVE,
       index: true,
     },
+    individualBlock: {
+      isBlocked: { type: Boolean, default: false },
+      reason: { type: String, default: '' },
+      blockedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'SuperAdmin', default: null },
+      blockedAt: { type: Date, default: null },
+    },
     // Director Delegation Configuration (MD can delegate specific scopes to Directors)
     delegatedPermissions: {
       canManageRoles: {

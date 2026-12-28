@@ -11,6 +11,11 @@ const { generateOtp, hashOtp, verifyOtp } = require('../utils/otp');
 const { encrypt, decrypt } = require('../utils/crypto');
 const { sendOtpEmail } = require('../services/emailService');
 const { logAudit } = require('../services/auditService');
+const {
+  provisionNewOwnerTrial,
+  getOrganizationSubscriptionOverview,
+} = require('../services/subscriptionService');
+const { emitSuperAdminNotification } = require('../services/superAdminNotificationService');
 
 /**
  * Check if initial Managing Director / Organization bootstrap is required.
@@ -85,6 +90,24 @@ const executeOwnerRegistration = async ({ name, email, rawPassword, req }) => {
     });
   }
 
+  // Provision automatic 30-day free trial for newly registered Owner (once per Owner)
+  const { subscription } = await provisionNewOwnerTrial({
+    organizationId: org._id,
+    ownerId: user._id,
+    performedByName: 'Owner Registration',
+  });
+
+  await emitSuperAdminNotification({
+    title: `New Owner Registered: ${user.firstName} ${user.lastName}`.trim(),
+    message: `${org.name} (${emailClean}) registered and started a ${subscription?.durationDays || 30}-day free trial.`,
+    category: 'registration',
+    soundType: 'registration',
+    organizationId: org._id,
+    ownerId: user._id,
+    linkUrl: `/superadmin/owners/${org._id}`,
+    idempotencyKey: `sa-reg-${org._id}`,
+  });
+
   await logAudit({
     organizationId: org._id,
     action: AUDIT_ACTIONS.USER_CREATED,
@@ -125,6 +148,7 @@ const executeOwnerRegistration = async ({ name, email, rawPassword, req }) => {
       enabledModules: MODULE_LIST,
       allowedModules: MODULE_LIST,
       allowedPermissions: DEFAULT_ROLE_PERMISSIONS[ROLES.OWNER]?.permissions || DEFAULT_ROLE_PERMISSIONS[ROLES.MANAGING_DIRECTOR].permissions,
+      subscription: await getOrganizationSubscriptionOverview(org._id),
     },
   };
 };
@@ -684,6 +708,24 @@ const verifyInitialMDOtp = async (req, res, next) => {
       );
     }
 
+    // Provision automatic 30-day free trial for newly registered MD/Owner
+    await provisionNewOwnerTrial({
+      organizationId: org._id,
+      ownerId: mdUser._id,
+      performedByName: 'Initial MD Registration',
+    });
+
+    await emitSuperAdminNotification({
+      title: `New Owner Registered: ${mdUser.firstName} ${mdUser.lastName}`.trim(),
+      message: `${org.name} (${mdUser.email}) completed verification and started their free trial.`,
+      category: 'registration',
+      soundType: 'registration',
+      organizationId: org._id,
+      ownerId: mdUser._id,
+      linkUrl: `/superadmin/owners/${org._id}`,
+      idempotencyKey: `sa-reg-${org._id}`,
+    });
+
     // Generate JWT token
     const token = signToken({
       userId: mdUser._id,
@@ -726,6 +768,7 @@ const verifyInitialMDOtp = async (req, res, next) => {
         enabledModules: MODULE_LIST,
         allowedModules: MODULE_LIST,
         allowedPermissions: DEFAULT_ROLE_PERMISSIONS[ROLES.MANAGING_DIRECTOR].permissions,
+        subscription: await getOrganizationSubscriptionOverview(org._id),
       },
     });
   } catch (err) {
@@ -860,6 +903,14 @@ const bootstrapOwner = async (req, res, next) => {
       });
     }
 
+    await provisionNewOwnerTrial({
+      organizationId: org._id,
+      ownerId: owner._id,
+      performedByName: 'Bootstrap Owner',
+    });
+
+    const subscriptionOverview = await getOrganizationSubscriptionOverview(org._id);
+
     const token = signToken({
       userId: owner._id,
       organizationId: org._id,
@@ -892,6 +943,7 @@ const bootstrapOwner = async (req, res, next) => {
         designation: owner.designation,
         organizationId: org._id,
         organizationName: org.name,
+        subscription: subscriptionOverview,
       },
     });
   } catch (err) {
@@ -950,6 +1002,15 @@ const login = async (req, res, next) => {
       });
     }
 
+    if (user.individualBlock?.isBlocked) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your employee account has been restricted by Platform Administration.',
+        accountStatus: 'blocked',
+        reason: user.individualBlock.reason || user.statusChangeReason || 'Account blocked',
+      });
+    }
+
     if (!user.isActive || user.accountStatus === ACCOUNT_STATUSES.DEACTIVATED) {
       return res.status(403).json({
         success: false,
@@ -964,6 +1025,16 @@ const login = async (req, res, next) => {
     await user.save();
 
     const org = await Organization.findById(user.organizationId).lean();
+    if (org && org.isActive === false) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your organization access has been restricted by Platform Administration.',
+        accountStatus: 'suspended',
+        reason: 'Organization blocked by Super Admin',
+      });
+    }
+
+    const subscriptionOverview = await getOrganizationSubscriptionOverview(user.organizationId);
 
     const token = signToken({
       userId: user._id,
@@ -1034,6 +1105,7 @@ const login = async (req, res, next) => {
         enabledModules: isMD ? MODULE_LIST : (org?.enabledModules || MODULE_LIST),
         allowedModules,
         allowedPermissions,
+        subscription: subscriptionOverview,
       },
     });
   } catch (err) {
@@ -1048,6 +1120,7 @@ const getMe = async (req, res, next) => {
   try {
     const user = req.user;
     const org = await Organization.findById(req.organizationId).lean();
+    const subscriptionOverview = await getOrganizationSubscriptionOverview(req.organizationId);
     const isMD = isManagingDirectorRole(user.role);
 
     let allowedModules;
@@ -1097,6 +1170,7 @@ const getMe = async (req, res, next) => {
         enabledModules: isMD ? MODULE_LIST : (org?.enabledModules || MODULE_LIST),
         allowedModules,
         allowedPermissions,
+        subscription: subscriptionOverview,
       },
     });
   } catch (err) {

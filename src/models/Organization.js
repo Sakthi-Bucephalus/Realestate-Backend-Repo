@@ -80,6 +80,15 @@ const OrganizationSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    hasUsedFreeTrial: {
+      type: Boolean,
+      default: false,
+    },
+    onboardingDate: {
+      type: Date,
+      default: null,
+      index: true,
+    },
   },
   {
     timestamps: true,
@@ -87,5 +96,6 @@ const OrganizationSchema = new mongoose.Schema(
 );
 
 OrganizationSchema.index({ email: 1 });
+OrganizationSchema.index({ createdAt: -1 });
 
 module.exports = mongoose.model('Organization', OrganizationSchema);

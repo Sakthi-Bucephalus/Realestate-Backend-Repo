@@ -2,10 +2,12 @@ const express = require('express');
 const router = express.Router();
 const settingsController = require('../controllers/settingsController');
 const { requireAuth } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../middleware/subscriptionAccess');
 const { requireRole } = require('../middleware/rbac');
 const { ROLES } = require('../constants/roles');
 
 router.use(requireAuth);
+router.use(requireActiveSubscription);
 
 router.get('/profile', settingsController.getOrgSettings);
 router.put('/profile', requireRole(ROLES.MANAGING_DIRECTOR, ROLES.DIRECTOR, ROLES.OWNER, ROLES.ADMIN), settingsController.updateOrgProfile);

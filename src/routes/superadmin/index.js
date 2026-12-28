@@ -14,6 +14,9 @@ const metaCtrl = require('../../controllers/superadmin/superAdminMetaController'
 const auditCtrl = require('../../controllers/superadmin/superAdminAuditController');
 const ticketCtrl = require('../../controllers/superadmin/superAdminTicketController');
 const reportCtrl = require('../../controllers/superadmin/superAdminReportController');
+const settingsCtrl = require('../../controllers/superadmin/superAdminSettingsController');
+const monitoringCtrl = require('../../controllers/superadmin/superAdminMonitoringController');
+const notificationCtrl = require('../../controllers/superadmin/superAdminNotificationController');
 
 // 1. Public Authentication Endpoints
 router.get('/auth/bootstrap-status', authCtrl.getBootstrapStatus);
@@ -33,16 +36,17 @@ router.get('/auth/me', authCtrl.getMe);
 router.post('/auth/register', authCtrl.register);
 router.post('/auth/logout', authCtrl.logout);
 
-// Dashboard Analytics
+// Dashboard Analytics & Revenue
 router.get('/dashboard/kpis', dashboardCtrl.getDashboardKpis);
 router.get('/dashboard/charts', dashboardCtrl.getDashboardCharts);
 
-// Owner 360 & Tenant Management
+// Owner 360, Paid Users, Free Trial Users, Onboarding & Access Control
 router.get('/owners', ownerCtrl.getOwners);
 router.get('/owners/:id', ownerCtrl.getOwner360);
 router.put('/owners/:id', ownerCtrl.updateOwner);
 router.patch('/owners/:id/status', ownerCtrl.toggleOwnerStatus);
 router.get('/owners/:id/employees', ownerCtrl.getOwnerEmployees);
+router.patch('/owners/:id/employees/:employeeId/status', ownerCtrl.toggleEmployeeStatus);
 
 // Subscriptions & Trials
 router.get('/subscriptions', subscriptionCtrl.getSubscriptions);
@@ -51,11 +55,32 @@ router.post('/subscriptions/expire-trial', subscriptionCtrl.expireTrial);
 router.post('/subscriptions/activate', subscriptionCtrl.activateSubscription);
 router.post('/subscriptions/status', subscriptionCtrl.toggleSubscriptionStatus);
 
-// Manual Payments & Ledger
+// Payment Requests, Approvals, Rejections & Manual Ledger
 router.get('/payments', paymentCtrl.getPayments);
 router.post('/payments', paymentCtrl.recordPayment);
 router.get('/payments/:id', paymentCtrl.getPaymentReceipt);
+router.post('/payments/:id/approve', paymentCtrl.approvePayment);
+router.post('/payments/:id/reject', paymentCtrl.rejectPayment);
 router.patch('/payments/:id/status', paymentCtrl.updatePaymentStatus);
+
+// Dynamic Subscription Settings, Local QR Upload & Notification Settings
+router.get('/settings', settingsCtrl.getSettings);
+router.put('/settings/subscription', settingsCtrl.updateSubscriptionSettings);
+router.post('/settings/qr', settingsCtrl.uploadQrCode);
+router.put('/settings/notifications', settingsCtrl.updateNotificationSettings);
+
+// Platform Monitoring (Instagram Accounts, Facebook Accounts & Instant Forms, Automations, Health)
+router.get('/monitoring/instagram-accounts', monitoringCtrl.getInstagramAccounts);
+router.get('/monitoring/instagram-accounts/:accountId', monitoringCtrl.getInstagramAccountDetails);
+router.get('/monitoring/facebook', monitoringCtrl.getFacebookMonitoring);
+router.get('/monitoring/automations', monitoringCtrl.getAutomationMonitoring);
+router.get('/monitoring/health', monitoringCtrl.getIntegrationHealth);
+
+// Real-Time Notifications & Notification Center
+router.get('/notifications/stream', notificationCtrl.streamNotifications);
+router.get('/notifications', notificationCtrl.getNotifications);
+router.patch('/notifications/:id/read', notificationCtrl.markRead);
+router.post('/notifications/mark-all-read', notificationCtrl.markAllRead);
 
 // Feature Entitlements & Facebook Module Access
 router.get('/entitlements/owner/:ownerId', entitlementCtrl.getEntitlementsByOwner);
@@ -76,7 +101,7 @@ router.get('/tickets/:id', ticketCtrl.getTicketById);
 router.post('/tickets/:id/reply', ticketCtrl.replyToTicket);
 router.patch('/tickets/:id/status', ticketCtrl.updateTicketStatus);
 
-// Reports & CSV Exports
+// Reports & CSV Exports (Respect active filters)
 router.get('/reports/owners/export', reportCtrl.exportOwnersCsv);
 router.get('/reports/payments/export', reportCtrl.exportPaymentsCsv);
 

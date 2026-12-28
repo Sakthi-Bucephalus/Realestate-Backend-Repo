@@ -2,11 +2,13 @@ const express = require('express');
 const router = express.Router();
 const employeeController = require('../controllers/employeeController');
 const { requireAuth } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../middleware/subscriptionAccess');
 const { requireModule, requirePermission, requireRole } = require('../middleware/rbac');
 const { MODULES } = require('../constants/modules');
 const { ROLES } = require('../constants/roles');
 
 router.use(requireAuth);
+router.use(requireActiveSubscription);
 router.use(requireModule(MODULES.EMPLOYEES));
 
 // List employees & users

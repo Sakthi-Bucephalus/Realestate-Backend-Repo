@@ -10,6 +10,7 @@ const mediaController = require('../controllers/instagram/instagramMediaControll
 const insightsController = require('../controllers/instagram/instagramInsightsController');
 
 const { requireAuth } = require('../middleware/auth');
+const { requireActiveSubscription } = require('../middleware/subscriptionAccess');
 const { requireModule, requirePermission, requireRole } = require('../middleware/rbac');
 const { requireInstagramCapability } = require('../middleware/instagramAccess');
 const { MODULES } = require('../constants/modules');
@@ -33,6 +34,7 @@ router.get('/connect/callback', accountController.handleOAuthGetRedirect);
 
 // 2. Authenticated CRM Instagram Endpoints
 router.use(requireAuth);
+router.use(requireActiveSubscription);
 router.use(requireModule(MODULES.LEADS));
 router.use(requireInstagramCapability('view'));
 

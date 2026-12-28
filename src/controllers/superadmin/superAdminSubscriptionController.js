@@ -1,6 +1,8 @@
 const Subscription = require('../../models/Subscription');
 const Organization = require('../../models/Organization');
 const SuperAdminAuditLog = require('../../models/SuperAdminAuditLog');
+const { getPlatformSettings, addDurationToDate, resolveEffectiveSubscriptionState } = require('../../services/subscriptionService');
+const { formatDateIST } = require('../../utils/istDate');
 
 const logAudit = async (adminId, adminName, action, targetOrgId, details = {}, req = null) => {
   try {
@@ -168,11 +170,13 @@ const expireTrial = async (req, res, next) => {
 
 const activateSubscription = async (req, res, next) => {
   try {
+    const settings = await getPlatformSettings();
     const {
       subscriptionId,
-      planName = 'STARTER',
-      durationMonths = 1,
-      price = 0,
+      planName = settings.planName || 'LevoraLead Pro',
+      durationMonths = 0,
+      durationDays = 0,
+      price = settings.price || 0,
       billingCycle = 'monthly',
       reason,
     } = req.body;
@@ -182,30 +186,74 @@ const activateSubscription = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Subscription not found' });
     }
 
-    const startDate = new Date();
-    const endDate = new Date(startDate);
-    endDate.setMonth(endDate.getMonth() + parseInt(durationMonths, 10));
+    const now = new Date();
+    await resolveEffectiveSubscriptionState(sub, now);
 
-    sub.status = 'active';
-    sub.planName = planName;
-    sub.subscriptionStartDate = startDate;
-    sub.subscriptionEndDate = endDate;
-    sub.billingCycle = billingCycle;
-    sub.price = price;
+    const spec = {
+      durationDays:
+        parseInt(durationDays, 10) > 0
+          ? parseInt(durationDays, 10)
+          : !(parseInt(durationMonths, 10) > 0) && settings.durationUnit === 'days'
+          ? settings.durationValue
+          : 0,
+      durationMonths:
+        parseInt(durationDays, 10) > 0
+          ? 0
+          : parseInt(durationMonths, 10) > 0
+          ? parseInt(durationMonths, 10)
+          : settings.durationUnit === 'months'
+          ? settings.durationValue
+          : 1,
+    };
+
+    let startDate = now;
+    let endDate;
+    if (sub.status === 'active' && sub.subscriptionEndDate && new Date(sub.subscriptionEndDate) > now && settings.earlyRenewalPreserveDays) {
+      startDate = new Date(sub.subscriptionEndDate);
+      endDate = addDurationToDate(startDate, spec);
+      sub.scheduledRenewal = {
+        isScheduled: true,
+        planName,
+        startDate,
+        endDate,
+        durationDays: spec.durationDays,
+        durationMonths: spec.durationMonths,
+        price,
+        paymentId: null,
+      };
+    } else {
+      endDate = addDurationToDate(startDate, spec);
+      sub.status = 'active';
+      sub.planName = planName;
+      sub.subscriptionStartDate = startDate;
+      sub.subscriptionEndDate = endDate;
+      sub.durationDays = spec.durationDays;
+      sub.billingCycle = billingCycle;
+      sub.price = price;
+      sub.lastReminderSentForExpiry = { expiryTimestamp: 0, daysSent: [] };
+    }
+
     sub.statusHistory.unshift({
       status: 'active',
-      reason: reason || `Subscription activated for ${planName} (${durationMonths} month/s)`,
+      reason: reason || `Subscription activated for ${planName} until ${formatDateIST(endDate)}`,
       changedBy: req.superAdmin._id,
       changedByName: req.superAdmin.fullName,
-      changedAt: new Date(),
+      changedAt: now,
     });
 
     await sub.save();
-    await logAudit(req.superAdmin._id, req.superAdmin.fullName, 'SUBSCRIPTION_ACTIVATED', sub.organizationId, { planName, durationMonths, price, billingCycle, reason }, req);
+    await logAudit(
+      req.superAdmin._id,
+      req.superAdmin.fullName,
+      'SUBSCRIPTION_ACTIVATED',
+      sub.organizationId,
+      { planName, durationMonths: spec.durationMonths, durationDays: spec.durationDays, price, billingCycle, reason },
+      req
+    );
 
     return res.json({
       success: true,
-      message: `Subscription successfully activated for plan "${planName}" until ${endDate.toLocaleDateString()}.`,
+      message: `Subscription successfully activated for plan "${planName}" until ${formatDateIST(endDate)}.`,
       data: sub,
     });
   } catch (err) {
