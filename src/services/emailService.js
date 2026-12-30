@@ -72,7 +72,7 @@ const getBaseEmailTemplate = ({ title, preheader, contentHtml }) => {
     <div class="footer">
       This is an automated operational notification from EstateFlow.<br />
       If you did not initiate this request, please contact your organization administrator immediately.<br />
-      &copy; ${new Date().getFullYear()} EstateFlow Real Estate Software.
+      &copy; ${new Date().getFullYear()} LevoraLead Software.
     </div>
   </div>
 </body>

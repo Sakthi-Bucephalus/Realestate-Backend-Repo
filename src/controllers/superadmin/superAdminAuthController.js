@@ -1,8 +1,16 @@
 const SuperAdmin = require('../../models/SuperAdmin');
 const SuperAdminAuditLog = require('../../models/SuperAdminAuditLog');
-const { signSuperAdminToken } = require('../../middleware/superAdminAuth');
+const {
+  signSuperAdminToken,
+  getSuperAdminTokenExpiresAt,
+  SUPERADMIN_JWT_EXPIRES_IN,
+} = require('../../middleware/superAdminAuth');
 const { generateOtp, hashOtp } = require('../../utils/otp');
 const { sendOtpEmail } = require('../../services/emailService');
+const {
+  replaceDocumentProfileImage,
+  removeDocumentProfileImage,
+} = require('../../services/cloudinaryService');
 
 const logAudit = async (adminId, adminName, action, details = {}, req = null) => {
   try {
@@ -279,6 +287,7 @@ const verifyRegistrationOtp = async (req, res, next) => {
         fullName: admin.fullName,
         email: admin.email,
         phone: admin.phone,
+        avatar: admin.avatar || '',
         role: admin.role,
         accountStatus: admin.accountStatus,
       },
@@ -451,11 +460,14 @@ const login = async (req, res, next) => {
       success: true,
       message: 'Super Admin login successful',
       token,
+      expiresIn: SUPERADMIN_JWT_EXPIRES_IN,
+      expiresAt: getSuperAdminTokenExpiresAt(token),
       admin: {
         id: admin._id,
         fullName: admin.fullName,
         email: admin.email,
         phone: admin.phone,
+        avatar: admin.avatar || '',
         role: admin.role,
         accountStatus: admin.accountStatus,
         lastLoginAt: admin.lastLoginAt,
@@ -624,11 +636,138 @@ const getMe = async (req, res, next) => {
         fullName: admin.fullName,
         email: admin.email,
         phone: admin.phone,
+        avatar: admin.avatar || '',
+        role: admin.role,
+        accountStatus: admin.accountStatus,
+        lastLoginAt: admin.lastLoginAt,
+        loginHistory: (admin.loginHistory || []).slice(0, 10),
+        createdAt: admin.createdAt,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 10b. Update Super Admin Profile
+ */
+const updateProfile = async (req, res, next) => {
+  try {
+    const admin = req.superAdmin;
+    const { fullName, phone } = req.body || {};
+
+    if (fullName !== undefined) {
+      const cleaned = String(fullName).trim();
+      if (!cleaned || cleaned.length < 2) {
+        return res.status(400).json({ success: false, message: 'Full name must be at least 2 characters.' });
+      }
+      admin.fullName = cleaned;
+    }
+
+    if (phone !== undefined) {
+      admin.phone = String(phone).trim();
+    }
+
+    await admin.save();
+    await logAudit(admin._id, admin.fullName, 'SUPERADMIN_PROFILE_UPDATED', { phone: admin.phone }, req);
+
+    return res.json({
+      success: true,
+      message: 'Super Admin profile updated successfully.',
+      admin: {
+        id: admin._id,
+        fullName: admin.fullName,
+        email: admin.email,
+        phone: admin.phone,
+        avatar: admin.avatar || '',
         role: admin.role,
         accountStatus: admin.accountStatus,
         lastLoginAt: admin.lastLoginAt,
         createdAt: admin.createdAt,
       },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 10c. Upload / Replace Super Admin Profile Image (Cloudinary)
+ */
+const uploadProfileImage = async (req, res, next) => {
+  try {
+    const { imageBase64, avatarBase64, mimeType = '' } = req.body || {};
+    const payload = imageBase64 || avatarBase64;
+    if (!payload) {
+      return res.status(400).json({
+        success: false,
+        message: 'Profile image payload is required (JPG, JPEG, PNG, or WEBP).',
+      });
+    }
+
+    const result = await replaceDocumentProfileImage({
+      doc: req.superAdmin,
+      imageBase64: payload,
+      mimeType,
+      ownerScope: 'superadmin',
+    });
+
+    await logAudit(
+      req.superAdmin._id,
+      req.superAdmin.fullName,
+      'SUPERADMIN_AVATAR_UPDATED',
+      { avatarPublicId: result.avatarPublicId },
+      req
+    );
+
+    return res.json({
+      success: true,
+      message: 'Super Admin profile image updated successfully.',
+      data: result,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 10d. Remove Super Admin Profile Image
+ */
+const deleteProfileImage = async (req, res, next) => {
+  try {
+    const result = await removeDocumentProfileImage(req.superAdmin);
+    await logAudit(req.superAdmin._id, req.superAdmin.fullName, 'SUPERADMIN_AVATAR_REMOVED', {}, req);
+
+    return res.json({
+      success: true,
+      message: 'Super Admin profile image removed.',
+      data: result,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 10e. Refresh Super Admin session token (30-day rolling session)
+ */
+const refreshToken = async (req, res, next) => {
+  try {
+    const admin = req.superAdmin;
+    const token = signSuperAdminToken({
+      superAdminId: admin._id,
+      email: admin.email,
+      role: admin.role,
+      tokenVersion: admin.tokenVersion,
+    });
+
+    return res.json({
+      success: true,
+      message: 'Super Admin session refreshed successfully.',
+      token,
+      expiresIn: SUPERADMIN_JWT_EXPIRES_IN,
+      expiresAt: getSuperAdminTokenExpiresAt(token),
     });
   } catch (err) {
     next(err);
@@ -666,5 +805,9 @@ module.exports = {
   verifyResetOtp,
   resetPassword,
   getMe,
+  refreshToken,
+  updateProfile,
+  uploadProfileImage,
+  deleteProfileImage,
   logout,
 };

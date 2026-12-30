@@ -5,8 +5,16 @@ const MetaConnection = require('../../models/MetaConnection');
 const Subscription = require('../../models/Subscription');
 const SubscriptionPayment = require('../../models/SubscriptionPayment');
 const FeatureEntitlement = require('../../models/FeatureEntitlement');
+const SuperAdmin = require('../../models/SuperAdmin');
 const SuperAdminAuditLog = require('../../models/SuperAdminAuditLog');
 const SupportTicket = require('../../models/SupportTicket');
+<<<<<<< Updated upstream
+=======
+const { ROLE_LIST, ROLE_LABELS } = require('../../constants/roles');
+const { resolveIstDateRange, formatDateIST } = require('../../utils/istDate');
+const { resolveEffectiveSubscriptionState } = require('../../services/subscriptionService');
+const { emitSuperAdminNotification } = require('../../services/superAdminNotificationService');
+>>>>>>> Stashed changes
 
 const logAudit = async (adminId, adminName, action, targetOrgId, targetUserId, details = {}, req = null) => {
   try {
@@ -246,6 +254,12 @@ const getOwner360 = async (req, res, next) => {
       roleCounts[emp.role] = (roleCounts[emp.role] || 0) + 1;
     });
 
+    const distinctRoles = Array.from(new Set([...ROLE_LIST, ...Object.keys(roleCounts)]));
+    const availableRoles = distinctRoles.map((r) => ({
+      value: r,
+      label: ROLE_LABELS[r] || r.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    }));
+
     const totalPaidAmount = payments
       .filter((p) => p.status === 'confirmed')
       .reduce((sum, p) => sum + (p.amount || 0), 0);
@@ -291,6 +305,7 @@ const getOwner360 = async (req, res, next) => {
         },
         metaIntegration: safeMeta,
         employees,
+        availableRoles,
         payments,
         tickets,
         auditLogs,
@@ -386,15 +401,203 @@ const toggleOwnerStatus = async (req, res, next) => {
 const getOwnerEmployees = async (req, res, next) => {
   try {
     const orgId = req.params.id;
-    const employees = await User.find({ organizationId: orgId })
+    const {
+      search = '',
+      role = '',
+      accountStatus = '',
+      excludeOwner = '',
+      datePreset = '',
+      month = '',
+      year = '',
+      fromDate = '',
+      toDate = '',
+      sortBy = 'createdAt',
+      sortOrder = 'desc',
+      page = '',
+      limit = '',
+    } = req.query;
+
+    const query = { organizationId: orgId };
+    if (role) {
+      query.role = role;
+    } else if (excludeOwner === 'true') {
+      query.role = { $nin: OWNER_ROLES };
+    }
+
+    if (accountStatus === 'blocked') {
+      query['individualBlock.isBlocked'] = true;
+    } else if (accountStatus) {
+      query.accountStatus = accountStatus;
+    }
+
+    const { startDate, endDate } = resolveIstDateRange({
+      datePreset,
+      month,
+      year,
+      fromDate,
+      toDate,
+    });
+    if (startDate && endDate) {
+      query.createdAt = { $gte: startDate, $lte: endDate };
+    }
+
+    if (search && search.trim()) {
+      const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      query.$or = [
+        { firstName: regex },
+        { lastName: regex },
+        { email: regex },
+        { phone: regex },
+        { employeeId: regex },
+        { department: regex },
+        { designation: regex },
+      ];
+    }
+
+    const allowedSort = new Set(['createdAt', 'updatedAt', 'firstName', 'role', 'accountStatus']);
+    const safeSort = allowedSort.has(sortBy) ? sortBy : 'createdAt';
+    const safeDir = sortOrder === 'asc' ? 1 : -1;
+
+    const hasPagination = Boolean(page || limit);
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(parseInt(limit, 10) || 50, 200);
+
+    let cursor = User.find(query)
       .select('-password -otpHash')
       .populate('reportingTo', 'firstName lastName role employeeId')
-      .sort({ createdAt: -1 })
-      .lean();
+      .sort({ [safeSort]: safeDir });
+
+    if (hasPagination) {
+      cursor = cursor.skip((pageNum - 1) * limitNum).limit(limitNum);
+    }
+
+    const [employees, total, orgDistinctRoles] = await Promise.all([
+      cursor.lean(),
+      User.countDocuments(query),
+      User.distinct('role', { organizationId: orgId }),
+    ]);
+
+    const distinctRoles = Array.from(new Set([...ROLE_LIST, ...orgDistinctRoles]));
+    const availableRoles = distinctRoles.map((r) => ({
+      value: r,
+      label: ROLE_LABELS[r] || r.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    }));
 
     return res.json({
       success: true,
       data: employees,
+      availableRoles,
+      pagination: {
+        page: pageNum,
+        limit: limitNum,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limitNum)),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const getAllUsers = async (req, res, next) => {
+  try {
+    const {
+      page = 1,
+      limit = 15,
+      search = '',
+      role = '',
+      organizationId = '',
+      accountStatus = '',
+      datePreset = '',
+      month = '',
+      year = '',
+      fromDate = '',
+      toDate = '',
+      sortBy = 'createdAt',
+      sortOrder = 'desc',
+    } = req.query;
+
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(parseInt(limit, 10) || 15, 100);
+    const skip = (pageNum - 1) * limitNum;
+
+    const query = {};
+    if (organizationId) query.organizationId = organizationId;
+    if (role) query.role = role;
+    if (accountStatus === 'blocked') {
+      query['individualBlock.isBlocked'] = true;
+    } else if (accountStatus) {
+      query.accountStatus = accountStatus;
+    }
+
+    const { startDate, endDate, filterType, label } = resolveIstDateRange({
+      datePreset,
+      month,
+      year,
+      fromDate,
+      toDate,
+    });
+    if (startDate && endDate) {
+      query.createdAt = { $gte: startDate, $lte: endDate };
+    }
+
+    if (search && search.trim()) {
+      const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const matchingOrgs = await Organization.find({ name: regex }).select('_id').lean();
+      const orgIds = matchingOrgs.map((o) => o._id);
+      query.$or = [
+        { firstName: regex },
+        { lastName: regex },
+        { email: regex },
+        { phone: regex },
+        { employeeId: regex },
+        ...(orgIds.length > 0 ? [{ organizationId: { $in: orgIds } }] : []),
+      ];
+    }
+
+    const allowedSort = new Set(['createdAt', 'updatedAt', 'firstName', 'role', 'accountStatus']);
+    const safeSort = allowedSort.has(sortBy) ? sortBy : 'createdAt';
+    const safeDir = sortOrder === 'asc' ? 1 : -1;
+
+    const [total, users, roleCountsAgg, allDistinctRoles, superAdmins] = await Promise.all([
+      User.countDocuments(query),
+      User.find(query)
+        .select('-password -otpHash')
+        .populate('organizationId', 'name isActive email')
+        .populate('reportingTo', 'firstName lastName role')
+        .sort({ [safeSort]: safeDir })
+        .skip(skip)
+        .limit(limitNum)
+        .lean(),
+      User.aggregate([{ $group: { _id: '$role', count: { $sum: 1 } } }]),
+      User.distinct('role'),
+      SuperAdmin.find()
+        .select('fullName email phone avatar role accountStatus lastLoginAt createdAt')
+        .sort({ createdAt: -1 })
+        .lean(),
+    ]);
+
+    const roleCounts = Object.fromEntries(roleCountsAgg.map((r) => [r._id, r.count]));
+    const distinctRoles = Array.from(new Set([...ROLE_LIST, ...allDistinctRoles]));
+    const availableRoles = distinctRoles.map((r) => ({
+      value: r,
+      label: ROLE_LABELS[r] || r.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+      count: roleCounts[r] || 0,
+    }));
+
+    return res.json({
+      success: true,
+      data: users,
+      availableRoles,
+      roleCounts,
+      superAdmins,
+      dateRange: { startDate, endDate, filterType, label },
+      pagination: {
+        page: pageNum,
+        limit: limitNum,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limitNum)),
+      },
     });
   } catch (err) {
     next(err);
@@ -407,4 +610,5 @@ module.exports = {
   updateOwner,
   toggleOwnerStatus,
   getOwnerEmployees,
+  getAllUsers,
 };

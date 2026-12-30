@@ -30,6 +30,10 @@ router.use(requireSuperAdminAuth);
 
 // Profile & Admin Management
 router.get('/auth/me', authCtrl.getMe);
+router.post('/auth/refresh', authCtrl.refreshToken);
+router.put('/auth/profile', authCtrl.updateProfile);
+router.post('/auth/profile-image', authCtrl.uploadProfileImage);
+router.delete('/auth/profile-image', authCtrl.deleteProfileImage);
 router.post('/auth/register', authCtrl.register);
 router.post('/auth/logout', authCtrl.logout);
 
@@ -37,12 +41,21 @@ router.post('/auth/logout', authCtrl.logout);
 router.get('/dashboard/kpis', dashboardCtrl.getDashboardKpis);
 router.get('/dashboard/charts', dashboardCtrl.getDashboardCharts);
 
+<<<<<<< Updated upstream
 // Owner 360 & Tenant Management
+=======
+// Owner 360, Paid Users, Free Trial Users, Onboarding, Cross-Tenant Users & Access Control
+>>>>>>> Stashed changes
 router.get('/owners', ownerCtrl.getOwners);
 router.get('/owners/:id', ownerCtrl.getOwner360);
 router.put('/owners/:id', ownerCtrl.updateOwner);
 router.patch('/owners/:id/status', ownerCtrl.toggleOwnerStatus);
 router.get('/owners/:id/employees', ownerCtrl.getOwnerEmployees);
+<<<<<<< Updated upstream
+=======
+router.patch('/owners/:id/employees/:employeeId/status', ownerCtrl.toggleEmployeeStatus);
+router.get('/users', ownerCtrl.getAllUsers);
+>>>>>>> Stashed changes
 
 // Subscriptions & Trials
 router.get('/subscriptions', subscriptionCtrl.getSubscriptions);
@@ -76,8 +89,14 @@ router.get('/tickets/:id', ticketCtrl.getTicketById);
 router.post('/tickets/:id/reply', ticketCtrl.replyToTicket);
 router.patch('/tickets/:id/status', ticketCtrl.updateTicketStatus);
 
+<<<<<<< Updated upstream
 // Reports & CSV Exports
+=======
+// Reports & CSV Exports (Respect active filters)
+router.get('/reports/summary', reportCtrl.getReportsSummary);
+>>>>>>> Stashed changes
 router.get('/reports/owners/export', reportCtrl.exportOwnersCsv);
 router.get('/reports/payments/export', reportCtrl.exportPaymentsCsv);
+router.get('/reports/employees/export', reportCtrl.exportEmployeesCsv);
 
 module.exports = router;
