@@ -1,8 +1,10 @@
 const Subscription = require('../../models/Subscription');
 const Organization = require('../../models/Organization');
 const SuperAdminAuditLog = require('../../models/SuperAdminAuditLog');
+
 const { getPlatformSettings, addDurationToDate, resolveEffectiveSubscriptionState } = require('../../services/subscriptionService');
-const { formatDateIST } = require('../../utils/istDate');
+const { formatDateIST, resolveIstDateRange } = require('../../utils/istDate');
+
 
 const logAudit = async (adminId, adminName, action, targetOrgId, details = {}, req = null) => {
   try {
@@ -30,54 +32,120 @@ const getSubscriptions = async (req, res, next) => {
       status = '',
       planName = '',
       search = '',
+      datePreset = '',
+      month = '',
+      year = '',
+      fromDate = '',
+      toDate = '',
+      sortBy = 'createdAt',
+      sortOrder = 'desc',
     } = req.query;
 
-    const pageNum = parseInt(page, 10) || 1;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.min(parseInt(limit, 10) || 10, 100);
     const skip = (pageNum - 1) * limitNum;
 
-    const query = {};
-    if (status) query.status = status;
-    if (planName) query.planName = planName;
+    const now = new Date();
+    const andClauses = [];
 
-    if (search) {
-      const matchingOrgs = await Organization.find({
-        $or: [{ name: new RegExp(search, 'i') }, { email: new RegExp(search, 'i') }],
-      }).select('_id');
-      const orgIds = matchingOrgs.map((o) => o._id);
-      query.organizationId = { $in: orgIds };
+    if (status === 'trial') {
+      andClauses.push({ status: 'trial', trialEndDate: { $gt: now } });
+    } else if (status === 'active') {
+      andClauses.push({
+        status: 'active',
+        $or: [{ subscriptionEndDate: { $gt: now } }, { subscriptionEndDate: null }],
+      });
+    } else if (status === 'expired') {
+      andClauses.push({
+        $or: [
+          { status: 'expired' },
+          { status: 'trial', trialEndDate: { $lte: now } },
+          { status: 'active', subscriptionEndDate: { $lte: now } },
+        ],
+      });
+    } else if (status === 'pending' || status === 'payment_pending') {
+      andClauses.push({ status: 'payment_pending' });
+    } else if (status) {
+      andClauses.push({ status });
     }
+
+    if (planName) andClauses.push({ planName });
+
+    const { startDate, endDate, filterType, label } = resolveIstDateRange({
+      datePreset,
+      month,
+      year,
+      fromDate,
+      toDate,
+    });
+    if (startDate && endDate) {
+      andClauses.push({
+        $or: [
+          { subscriptionStartDate: { $gte: startDate, $lte: endDate } },
+          { trialStartDate: { $gte: startDate, $lte: endDate } },
+          { createdAt: { $gte: startDate, $lte: endDate } },
+        ],
+      });
+    }
+
+    if (search && search.trim()) {
+      const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const matchingOrgs = await Organization.find({
+        $or: [{ name: regex }, { email: regex }, { phone: regex }],
+      })
+        .select('_id')
+        .lean();
+      const orgIds = matchingOrgs.map((o) => o._id);
+      andClauses.push({
+        $or: [{ organizationId: { $in: orgIds } }, { planName: regex }],
+      });
+    }
+
+    const query = andClauses.length > 0 ? { $and: andClauses } : {};
+    const allowedSort = new Set(['createdAt', 'subscriptionEndDate', 'trialEndDate', 'price', 'status']);
+    const safeSort = allowedSort.has(sortBy) ? sortBy : 'createdAt';
+    const safeDir = sortOrder === 'asc' ? 1 : -1;
 
     const total = await Subscription.countDocuments(query);
     const subscriptions = await Subscription.find(query)
       .populate('organizationId', 'name legalName email phone isActive')
-      .populate('ownerId', 'firstName lastName email phone')
-      .sort({ createdAt: -1 })
+      .populate('ownerId', 'firstName lastName email phone avatar')
+      .sort({ [safeSort]: safeDir })
       .skip(skip)
       .limit(limitNum)
       .lean();
 
-    const enriched = subscriptions.map((sub) => {
-      const targetDate = sub.status === 'trial' ? sub.trialEndDate : sub.subscriptionEndDate || sub.trialEndDate;
-      const remainingDays = targetDate
-        ? Math.max(0, Math.ceil((new Date(targetDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
-        : 0;
+    const enriched = [];
+    for (const sub of subscriptions) {
+      const eff = await resolveEffectiveSubscriptionState(sub, now);
+      let trialStatus = 'Not Applicable';
+      if (eff.status === 'trial') trialStatus = 'Active';
+      else if (eff.status === 'expired' && !sub.subscriptionStartDate) trialStatus = 'Expired';
+      else if (sub.subscriptionStartDate) trialStatus = 'Converted';
 
-      return {
+      const renewalStatus = sub.scheduledRenewal?.isScheduled ? 'Scheduled' : 'None';
+
+      enriched.push({
         ...sub,
-        remainingDays,
-        isExpired: targetDate ? new Date(targetDate).getTime() < Date.now() : false,
-      };
-    });
+        effectiveStatus: eff.status,
+        remainingDays: eff.remainingDays,
+        isExpired: eff.isExpired,
+        expiryDate: eff.expiryDate,
+        expiryDateIST: eff.expiryDateIST,
+        trialStatus,
+        renewalStatus,
+      });
+    }
 
     return res.json({
       success: true,
       data: enriched,
+      dateRange: { startDate, endDate, filterType, label },
       pagination: {
         page: pageNum,
         limit: limitNum,
         total,
-        totalPages: Math.ceil(total / limitNum),
+        totalPages: Math.max(1, Math.ceil(total / limitNum)),
       },
     });
   } catch (err) {

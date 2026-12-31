@@ -6,16 +6,23 @@ const { ROLES, isManagingDirectorRole } = require('../constants/roles');
 const { MODULE_LIST } = require('../constants/modules');
 const { DEFAULT_ROLE_PERMISSIONS } = require('../constants/permissions');
 const { ACCOUNT_STATUSES, AUDIT_ACTIONS } = require('../constants/statuses');
-const { signToken } = require('../utils/token');
+const { signToken, getTokenExpiresAt, JWT_EXPIRES_IN } = require('../utils/token');
 const { generateOtp, hashOtp, verifyOtp } = require('../utils/otp');
 const { encrypt, decrypt } = require('../utils/crypto');
 const { sendOtpEmail } = require('../services/emailService');
 const { logAudit } = require('../services/auditService');
+
+
 const {
   provisionNewOwnerTrial,
   getOrganizationSubscriptionOverview,
 } = require('../services/subscriptionService');
 const { emitSuperAdminNotification } = require('../services/superAdminNotificationService');
+const {
+  replaceDocumentProfileImage,
+  removeDocumentProfileImage,
+} = require('../services/cloudinaryService');
+
 
 /**
  * Check if initial Managing Director / Organization bootstrap is required.
@@ -1081,6 +1088,8 @@ const login = async (req, res, next) => {
       success: true,
       message: 'Sign in successful',
       token,
+      expiresIn: JWT_EXPIRES_IN,
+      expiresAt: getTokenExpiresAt(token),
       user: {
         id: user._id,
         firstName: user.firstName,
@@ -1387,6 +1396,101 @@ const changePassword = async (req, res, next) => {
 };
 
 /**
+ * Upload or replace profile image for currently authenticated user (Cloudinary)
+ */
+const uploadProfileImage = async (req, res, next) => {
+  try {
+    const { imageBase64, avatarBase64, mimeType = '' } = req.body || {};
+    const payload = imageBase64 || avatarBase64;
+    if (!payload) {
+      return res.status(400).json({
+        success: false,
+        message: 'Profile image payload is required (JPG, JPEG, PNG, or WEBP).',
+      });
+    }
+
+    const result = await replaceDocumentProfileImage({
+      doc: req.user,
+      imageBase64: payload,
+      mimeType,
+      ownerScope: req.user.role || 'user',
+    });
+
+    await logAudit({
+      organizationId: req.user.organizationId,
+      action: 'USER_PROFILE_IMAGE_UPDATED',
+      performedBy: req.user._id,
+      performedByName: `${req.user.firstName} ${req.user.lastName}`.trim(),
+      entityType: 'User',
+      entityId: req.user._id,
+      details: { avatarPublicId: result.avatarPublicId },
+      req,
+    });
+
+    return res.json({
+      success: true,
+      message: 'Profile image updated successfully.',
+      data: result,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Remove profile image for currently authenticated user
+ */
+const deleteProfileImage = async (req, res, next) => {
+  try {
+    const result = await removeDocumentProfileImage(req.user);
+
+    await logAudit({
+      organizationId: req.user.organizationId,
+      action: 'USER_PROFILE_IMAGE_REMOVED',
+      performedBy: req.user._id,
+      performedByName: `${req.user.firstName} ${req.user.lastName}`.trim(),
+      entityType: 'User',
+      entityId: req.user._id,
+      req,
+    });
+
+    return res.json({
+      success: true,
+      message: 'Profile image removed.',
+      data: result,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Refresh the authenticated user's session token (30-day rolling session).
+ * Validates account status and tokenVersion via requireAuth middleware.
+ */
+const refreshToken = async (req, res, next) => {
+  try {
+    const user = req.user;
+    const token = signToken({
+      userId: user._id,
+      organizationId: user.organizationId,
+      role: user.role,
+      tokenVersion: user.tokenVersion,
+    });
+
+    return res.json({
+      success: true,
+      message: 'Session refreshed successfully',
+      token,
+      expiresIn: JWT_EXPIRES_IN,
+      expiresAt: getTokenExpiresAt(token),
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
  * Trigger demo data seeding
  */
 const seedDemoData = async (req, res, next) => {
@@ -1415,8 +1519,11 @@ module.exports = {
   requestOtp,
   verifyOtpHandler,
   login,
+  refreshToken,
   getMe,
   resetPassword,
   changePassword,
+  uploadProfileImage,
+  deleteProfileImage,
   seedDemoData,
 };

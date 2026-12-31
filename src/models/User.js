@@ -65,6 +65,10 @@ const UserSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    avatarPublicId: {
+      type: String,
+      default: '',
+    },
     isEmailVerified: {
       type: Boolean,
       default: false,

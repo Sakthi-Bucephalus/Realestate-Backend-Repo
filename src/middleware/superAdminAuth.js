@@ -5,13 +5,23 @@ const getSuperAdminJwtSecret = () => {
   return process.env.SUPERADMIN_JWT_SECRET || 'superadmin_secure_jwt_secret_key_2026_levoralead_production';
 };
 
+const SUPERADMIN_JWT_EXPIRES_IN = process.env.SUPERADMIN_JWT_EXPIRES_IN || '30d';
+
 const signSuperAdminToken = (payload, options = {}) => {
   const secret = getSuperAdminJwtSecret();
   const defaultOptions = {
-    expiresIn: process.env.SUPERADMIN_JWT_EXPIRES_IN || '7d',
+    expiresIn: SUPERADMIN_JWT_EXPIRES_IN,
     issuer: 'LevoraLead-SuperAdmin-System',
   };
   return jwt.sign(payload, secret, { ...defaultOptions, ...options });
+};
+
+const getSuperAdminTokenExpiresAt = (token) => {
+  const decoded = jwt.decode(token);
+  if (decoded && decoded.exp) {
+    return new Date(decoded.exp * 1000).toISOString();
+  }
+  return new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
 };
 
 const verifySuperAdminToken = (token) => {
@@ -115,4 +125,6 @@ module.exports = {
   requireSuperAdminRole,
   signSuperAdminToken,
   verifySuperAdminToken,
+  getSuperAdminTokenExpiresAt,
+  SUPERADMIN_JWT_EXPIRES_IN,
 };

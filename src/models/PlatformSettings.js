@@ -66,7 +66,7 @@ const PlatformSettingsSchema = new mongoose.Schema(
     paymentInstructions: {
       type: String,
       default:
-        'Scan the QR code below with any UPI app, complete the payment, enter your UTR / Transaction ID, and upload payment proof for verification.',
+        'Scan the QR code below with any UPI app, complete the payment, enter your UTR / Transaction ID.',
       trim: true,
     },
     qrCodePath: {

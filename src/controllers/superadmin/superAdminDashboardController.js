@@ -2,7 +2,10 @@ const Organization = require('../../models/Organization');
 const User = require('../../models/User');
 const Subscription = require('../../models/Subscription');
 const SubscriptionPayment = require('../../models/SubscriptionPayment');
-const { resolveIstDateRange } = require('../../utils/istDate');
+const { resolveIstDateRange, formatDateIST } = require('../../utils/istDate');
+const { resolveEffectiveSubscriptionState } = require('../../services/subscriptionService');
+
+const OWNER_ROLES = ['owner', 'managing_director', 'md'];
 
 const getDashboardKpis = async (req, res, next) => {
   try {
@@ -26,8 +29,12 @@ const getDashboardKpis = async (req, res, next) => {
 
     const now = new Date();
     const todayRange = resolveIstDateRange({ datePreset: 'today', now });
+    const weekRange = resolveIstDateRange({ datePreset: 'this_week', now });
     const monthRange = resolveIstDateRange({ datePreset: 'this_month', now });
     const yearRange = resolveIstDateRange({ datePreset: 'this_year', now });
+
+    const rangeOwnerMatch =
+      startDate && endDate ? { createdAt: { $gte: startDate, $lte: endDate } } : {};
 
     // Use approvedAt || paymentDate for confirmed revenue timing
     const approvedDateMatch = (s, e) => ({
@@ -52,10 +59,22 @@ const getDashboardKpis = async (req, res, next) => {
         : { status: { $in: ['rejected', 'failed'] } };
 
     // 1. Owner & Business metrics
-    const [totalOwners, activeOwners, suspendedOwners] = await Promise.all([
+    const [
+      totalOwners,
+      activeOwners,
+      suspendedOwners,
+      newOwnersCount,
+      newOwnersToday,
+      newOwnersThisWeek,
+      newOwnersThisMonth,
+    ] = await Promise.all([
       Organization.countDocuments(),
       Organization.countDocuments({ isActive: true }),
       Organization.countDocuments({ isActive: false }),
+      Organization.countDocuments(rangeOwnerMatch),
+      Organization.countDocuments({ createdAt: { $gte: todayRange.startDate, $lte: todayRange.endDate } }),
+      Organization.countDocuments({ createdAt: { $gte: weekRange.startDate, $lte: weekRange.endDate } }),
+      Organization.countDocuments({ createdAt: { $gte: monthRange.startDate, $lte: monthRange.endDate } }),
     ]);
 
     // 2. Subscription status breakdown
@@ -161,6 +180,57 @@ const getDashboardKpis = async (req, res, next) => {
     const subscriptionRenewals = renewalConfirmed[0]?.count || 0;
     const trialToPaidConversions = trialConversionsAgg[0]?.conversions || 0;
 
+    // 5. Recent Activity Lists (Real Backend Records)
+    const [recentOrgsRaw, recentPendingPaymentsRaw, recentTransactionsRaw] = await Promise.all([
+      Organization.find().sort({ createdAt: -1 }).limit(5).lean(),
+      SubscriptionPayment.find({ status: 'pending' })
+        .populate('organizationId', 'name email isActive')
+        .populate('ownerId', 'firstName lastName email avatar')
+        .sort({ paymentDate: -1, createdAt: -1 })
+        .limit(5)
+        .lean(),
+      SubscriptionPayment.find()
+        .populate('organizationId', 'name email isActive')
+        .populate('ownerId', 'firstName lastName email avatar')
+        .populate('approvedBy', 'fullName')
+        .sort({ paymentDate: -1, createdAt: -1 })
+        .limit(8)
+        .lean(),
+    ]);
+
+    const recentOrgIds = recentOrgsRaw.map((o) => o._id);
+    const [recentOwnerUsers, recentOrgSubs] = recentOrgIds.length
+      ? await Promise.all([
+          User.find({ organizationId: { $in: recentOrgIds }, role: { $in: OWNER_ROLES } })
+            .select('organizationId firstName lastName email phone avatar')
+            .lean(),
+          Subscription.find({ organizationId: { $in: recentOrgIds } }).lean(),
+        ])
+      : [[], []];
+
+    const recentOwnerMap = Object.fromEntries(recentOwnerUsers.map((u) => [String(u.organizationId), u]));
+    const recentSubMap = Object.fromEntries(recentOrgSubs.map((s) => [String(s.organizationId), s]));
+
+    const recentOwners = [];
+    for (const org of recentOrgsRaw) {
+      const ownerUser = recentOwnerMap[String(org._id)];
+      const subDoc = recentSubMap[String(org._id)] || null;
+      const eff = await resolveEffectiveSubscriptionState(subDoc, now);
+      recentOwners.push({
+        id: org._id,
+        businessName: org.name,
+        ownerName: ownerUser ? `${ownerUser.firstName} ${ownerUser.lastName}`.trim() : 'Unassigned',
+        ownerAvatar: ownerUser?.avatar || '',
+        email: ownerUser?.email || org.email || '',
+        phone: ownerUser?.phone || org.phone || '',
+        registrationDate: org.createdAt,
+        registrationDateIST: formatDateIST(org.createdAt, true),
+        isActive: org.isActive,
+        subscriptionStatus: eff.hasSubscription ? eff.status : 'none',
+        planName: eff.planName || subDoc?.planName || 'No Plan',
+      });
+    }
+
     return res.json({
       success: true,
       dateRange: { startDate, endDate, filterType, label },
@@ -169,6 +239,10 @@ const getDashboardKpis = async (req, res, next) => {
           totalOwners,
           activeOwners,
           suspendedOwners,
+          newOwnersCount,
+          newOwnersToday,
+          newOwnersThisWeek,
+          newOwnersThisMonth,
           trialOwners: trialCount,
           activeSubscriptions: activeSubCount,
           totalPaidSubscriptions: activeSubCount,
@@ -196,6 +270,9 @@ const getDashboardKpis = async (req, res, next) => {
           subscriptionRenewals,
           trialToPaidConversions,
         },
+        recentOwners,
+        recentPaymentRequests: recentPendingPaymentsRaw,
+        recentTransactions: recentTransactionsRaw,
       },
     });
   } catch (err) {
@@ -243,10 +320,16 @@ const getDashboardCharts = async (req, res, next) => {
     }
 
     const ownerGrowthCounts = [];
+    const monthlyNewOwners = [];
     for (let i = 5; i >= 0; i--) {
+      const startD = new Date(now.getFullYear(), now.getMonth() - i, 1);
       const nextD = new Date(now.getFullYear(), now.getMonth() - i + 1, 1);
-      const count = await Organization.countDocuments({ createdAt: { $lt: nextD } });
-      ownerGrowthCounts.push(count);
+      const [cumulativeCount, monthlyNewCount] = await Promise.all([
+        Organization.countDocuments({ createdAt: { $lt: nextD } }),
+        Organization.countDocuments({ createdAt: { $gte: startD, $lt: nextD } }),
+      ]);
+      ownerGrowthCounts.push(cumulativeCount);
+      monthlyNewOwners.push(monthlyNewCount);
     }
 
     const [trial, active, expired, suspended, pending] = await Promise.all([
@@ -293,6 +376,10 @@ const getDashboardCharts = async (req, res, next) => {
         ownerGrowthChart: {
           labels: monthlyLabels,
           counts: ownerGrowthCounts,
+        },
+        registrationTrendChart: {
+          labels: monthlyLabels,
+          counts: monthlyNewOwners,
         },
         subscriptionDistribution: {
           trial,

@@ -27,6 +27,9 @@ router.post('/reset-password', authController.resetPassword);
 
 // Authenticated endpoints
 router.get('/me', requireAuth, authController.getMe);
+router.post('/refresh', requireAuth, authController.refreshToken);
 router.put('/change-password', requireAuth, authController.changePassword);
+router.post('/profile-image', requireAuth, authController.uploadProfileImage);
+router.delete('/profile-image', requireAuth, authController.deleteProfileImage);
 
 module.exports = router;
